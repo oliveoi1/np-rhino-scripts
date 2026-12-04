@@ -1,7 +1,7 @@
 {
-  "version": "0.1.88",
+  "version": "0.1.89",
   "branch": "main",
-  "updated": "2026-11-16",
+  "updated": "2026-12-04",
   "appFolders": [
     "launcher",
     "scripts",
@@ -15,6 +15,7 @@
     "run_np_launcher.py",
     "shared/np_deploy.py",
     "shared/group_cut_utils.py",
+    "shared/np_product_export.py",
     "scripts/python/np_menu.py",
     "scripts/python/np_menu_startup.py"
   ]

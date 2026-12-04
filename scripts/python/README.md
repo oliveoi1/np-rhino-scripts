@@ -39,6 +39,7 @@ Matches `SCRIPT_CHOICES` in `np_launcher.py`:
 - `11 export_blocks_to_skp.py`
 - `11a export_blocks_to_3dm.py`
 - `11b export_blocks_to_step.py`
+- `11c_export_blocks_to_glb.py`
 - `12 zero_sku_insertion_z.py`
 - `13 bounding_dimensions.py`
 - `14 numbered_dots.py`

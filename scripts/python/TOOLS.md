@@ -560,6 +560,25 @@ Otherwise it works like 11a: one file per distinct block (repeated instances are
 
 ---
 
+### 11c - Export Blocks to GLB
+
+Use this for an orbitable web preview. Each distinct product block gets one local
+`.glb` named after its block definition. For a portal asset, select a block whose
+definition name matches its catalog SKU.
+
+1. Run **Export Blocks to GLB** in Rhino 8.3 or later.
+2. Select a finished product block and press Enter. Choose an output folder.
+3. Open the resulting GLB in a local 3D viewer to check orientation and finish.
+
+Like STEP, the export places the first directly nested `SKUInsertionPt` at the
+origin and otherwise uses the block insertion point. Solids, surfaces, SubDs
+and meshes are included. Construction geometry and insertion markers are
+filtered out. Rhino writes the preview with Y up, materials and texture
+coordinates. A valid mesh and embedded assets are checked before an existing
+GLB is replaced.
+
+---
+
 ### 12 - Zero SKU Insertion Z
 
 **What it does:** Moves selected block instances vertically so nested `SKUInsertionPt` (or block insertion point) lands at **Z = 0**; X/Y unchanged.

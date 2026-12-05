@@ -9,14 +9,16 @@ Setup layers are not turned off for the write (that made SketchUp drop most
 nested product geometry).
 
 Materials: Prefer MaterialFromLayer. Temporary export copies normalize
-MaterialFromObject back to ByLayer when the object material is the same
-packaged wood map as the layer (never bake ByLayer onto FromObject — that
-made Rhino emit one materials/* folder per face and 60–90 MB SKPs). Maps are
-localized once per unique source image under system temp. Rhino's SKP writer
-still often leaves hasTexture="0" and may emit one materials/* folder per
-layer that shares maple; after Export we inject packaged maple / plywood-edge
-images once into the first matching folder and point every other material.xml
-at that single file so the .skp stays ~0.4–2 MB with grain.
+MaterialFromObject back to ByLayer when the object wood map matches the layer.
+Layers that share one packaged wood map are temporarily retargeted to a single
+material table entry so Rhino does not emit hundreds of maple materials/*.
+Maps are localized once under system temp for OpenImageIO; Rhino's writer may
+still write those absolute temp paths into material.xml (hasTexture=1) without
+packing the JPEG. After Export we rewrite every textured material.xml to a
+relative ./filename and copy the image into that materials/* folder. Temp
+stage dirs are deleted only after embeds are durable — SketchUp must never
+need /var/folders/.../np-skp-tex-*. Keep the .skp ~0.4–2 MB (no per-face JPEG
+copies, no cross-folder ../ texture links SketchUp cannot resolve).
 
 The origin of each file is the product's SKU insertion marker when it has one,
 else the block insertion point. If a file with that name already exists, it is
@@ -774,6 +776,9 @@ def with_textures_prepared(export_path, callback):
     We copy each unique source image once under system temp, retarget classic +
     RenderMaterial Filename (MaterialFromLayer keeps using the same table entry),
     then restore the original links after the write.
+
+    callback(tex_dir) receives the stage directory so post-export embed can copy
+    those bytes into the .skp before this finally block deletes the stage.
     """
     backups = []
     types = texture_types()
@@ -842,7 +847,7 @@ def with_textures_prepared(export_path, callback):
             "paths ({} unique file(s)), {} cleared, {} solid-only "
             "(restored after write).".format(
                 prepared, localized, len(shared_cache), cleared, baked_solid))
-        return callback()
+        return callback(tex_dir)
     finally:
         for index, snap in backups:
             try:
@@ -943,7 +948,11 @@ def avg_color_u32(rgb):
 
 
 def sketchup_textured_material_xml(name, filename, rgb, avg, image_path=None):
+    # SketchUp only reliably resolves textures next to material.xml (./file).
     path = image_path or ("./" + filename)
+    if not path.startswith("./"):
+        path = "./" + os.path.basename(path.replace("\\", "/"))
+    filename = os.path.basename(filename.replace("\\", "/"))
     return (
         '<?xml version="1.0" encoding="UTF-8" standalone="no" ?>\n'
         '<materialDocument xmlns="http://sketchup.google.com/schemas/sketchup/1.0/material" '
@@ -960,6 +969,17 @@ def sketchup_textured_material_xml(name, filename, rgb, avg, image_path=None):
     ).format(
         name=name, filename=filename, path=path,
         r=rgb[0], g=rgb[1], b=rgb[2], avg=avg)
+
+
+def sketchup_solid_material_xml(name, rgb):
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="no" ?>\n'
+        '<materialDocument xmlns="http://sketchup.google.com/schemas/sketchup/1.0/material" '
+        'xmlns:mat="http://sketchup.google.com/schemas/sketchup/1.0/material">\n'
+        '  <mat:material name="{name}" type="1" workflow="0" colorRed="{r}" colorGreen="{g}" '
+        'colorBlue="{b}" colorizeType="0" trans="1" useTrans="0" hasTexture="0" />\n'
+        '</materialDocument>\n'
+    ).format(name=name, r=rgb[0], g=rgb[1], b=rgb[2])
 
 
 def packaged_texture_for_sketchup_material(folder_name):
@@ -982,12 +1002,73 @@ def packaged_texture_for_sketchup_material(folder_name):
     return None, None
 
 
+def material_xml_image_path(xml_text):
+    match = re.search(r'\bpath="([^"]+)"', xml_text or "")
+    return match.group(1) if match else ""
+
+
+def is_external_texture_path(path):
+    """True when SketchUp would need a file outside the .skp archive."""
+    if not path:
+        return False
+    normalized = path.replace("\\", "/")
+    if normalized.startswith("./"):
+        return False
+    # Cross-folder links inside the zip are not reliable in SketchUp.
+    if normalized.startswith("../"):
+        return True
+    if os.path.isabs(path) or normalized.startswith("/"):
+        return True
+    lower = normalized.lower()
+    return (
+        "np-skp-tex" in lower
+        or "/var/folders/" in lower
+        or "/private/var/" in lower
+        or (len(path) >= 3 and path[1] == ":" and path[2] in ("/", "\\"))
+    )
+
+
+def embed_dest_filename(source_path, preferred_name=None):
+    if preferred_name:
+        return os.path.basename(preferred_name.replace("\\", "/"))
+    ext = texture_extension(source_path) or ".jpg"
+    if ext == ".jpeg":
+        ext = ".jpg"
+    base = os.path.basename(source_path or "").lower()
+    if "maple" in base:
+        return "maple{}".format(ext)
+    if "edge" in base or "plywood" in base:
+        return "plywood_edge{}".format(ext)
+    return "texture{}".format(ext)
+
+
+def resolve_embed_source(folder, xml_text, stage_dir=None):
+    """Pick durable bytes for a materials/* folder: packaged map or Rhino abs path."""
+    packaged_source, packaged_name = packaged_texture_for_sketchup_material(folder)
+    xml_path = material_xml_image_path(xml_text)
+    abs_source = None
+    if xml_path and is_external_texture_path(xml_path):
+        if os.path.isfile(xml_path):
+            abs_source = xml_path
+        elif stage_dir:
+            candidate = os.path.join(stage_dir, os.path.basename(xml_path.replace("\\", "/")))
+            if os.path.isfile(candidate):
+                abs_source = candidate
+
+    if packaged_source and os.path.isfile(packaged_source):
+        return packaged_source, embed_dest_filename(packaged_source, packaged_name)
+    if abs_source:
+        return abs_source, embed_dest_filename(abs_source, packaged_name)
+    return None, None
+
+
 # Healthy NP product SKPs are ~0.4–2 MB after one maple embed. 0.1.104 MaterialFromObject
-# bake copied the JPEG into hundreds of materials/* folders (60–90 MB). When Rhino
-# emits many maple folders (one per layer sharing the map), we store the JPEG once
-# in the first folder and point sibling material.xml files at it.
+# bake copied the JPEG into hundreds of materials/* folders (60–90 MB). Consolidate layers
+# onto one wood material before Export; never use cross-folder ../ texture links.
 MAX_REASONABLE_SKP_BYTES = 12 * 1024 * 1024
-MAX_INLINE_EMBEDS_PER_SOURCE = 12
+# With layer consolidation, one maple + one edge folder is typical. Keep a tiny
+# inline budget so a partial miss still stays near ~0.4–2 MB (not 60–90 MB).
+MAX_INLINE_EMBEDS_PER_SOURCE = 2
 
 
 def layer_material_index(layer_index):
@@ -1080,22 +1161,131 @@ def normalize_sketchup_attributes(obj):
     return attrs, False
 
 
-def embed_textures_into_skp(skp_path):
-    """Inject packaged wood maps into a Rhino-exported .skp (zip).
+def with_wood_layers_consolidated(callback):
+    """Temporarily point every layer sharing a wood map at one material index.
 
-    Rhino's SketchUp writer emits hasTexture=\"0\" colour-only materials even when
-    Material.FileName is a valid local JPEG. SketchUp-authored files store the
-    image under materials/<Name>/ and set hasTexture=\"1\". We rewrite the zip
-    after Export. When many materials/* folders share one wood map (typical when
-    dozens of layers use NP-Maple), the JPEG is stored once in the first folder
-    and sibling material.xml files use a relative path to it — never copy the
-    image into every folder (that is the 0.1.104 bloat failure).
+    Stops Rhino's SKP writer from emitting NP-Maple_2…NP-Maple_250 folders for
+    layers that all use the same packaged JPEG. Restores layer indices after.
+    """
+    key_to_canonical = {}
+    for index in range(sc.doc.Materials.Count):
+        key = material_wood_key(index)
+        if key and key not in key_to_canonical:
+            key_to_canonical[key] = index
+
+    backups = []
+    remapped = 0
+    for layer in list(sc.doc.Layers):
+        if layer is None:
+            continue
+        try:
+            if layer.IsDeleted:
+                continue
+        except Exception:
+            pass
+        try:
+            layer_index = layer.Index
+        except Exception:
+            continue
+        mat_idx = layer_material_index(layer_index)
+        key = material_wood_key(mat_idx)
+        if not key:
+            continue
+        canonical = key_to_canonical.get(key)
+        if canonical is None or canonical == mat_idx:
+            continue
+        snap = {}
+        for attr in ("RenderMaterialIndex", "MaterialIndex"):
+            if not hasattr(layer, attr):
+                continue
+            try:
+                snap[attr] = int(getattr(layer, attr))
+            except Exception:
+                continue
+        if not snap:
+            continue
+        backups.append((layer_index, snap))
+        for attr in snap:
+            try:
+                setattr(layer, attr, canonical)
+            except Exception:
+                pass
+        try:
+            sc.doc.Layers.Modify(layer, layer_index, True)
+        except Exception:
+            try:
+                sc.doc.Layers.Modify(layer, layer_index, False)
+            except Exception:
+                pass
+        remapped += 1
+
+    if remapped:
+        print(
+            "SketchUp materials: consolidated {} layer(s) onto shared wood "
+            "material(s) for Export.".format(remapped))
+    try:
+        return callback()
+    finally:
+        for layer_index, snap in backups:
+            try:
+                layer = sc.doc.Layers.FindIndex(layer_index)
+                if layer is None:
+                    continue
+                for attr, value in snap.items():
+                    try:
+                        setattr(layer, attr, value)
+                    except Exception:
+                        pass
+                try:
+                    sc.doc.Layers.Modify(layer, layer_index, True)
+                except Exception:
+                    sc.doc.Layers.Modify(layer, layer_index, False)
+            except Exception:
+                pass
+
+
+def rewrite_skp_zip(work_dir, skp_path):
+    """Repack work_dir over skp_path."""
+    fd, tmp_skp = tempfile.mkstemp(prefix="np-skp-", suffix=".skp")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp_skp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for root, _dirs, files in os.walk(work_dir):
+                for name in files:
+                    full = os.path.join(root, name)
+                    rel = os.path.relpath(full, work_dir).replace("\\", "/")
+                    zout.write(full, rel)
+        if hasattr(os, "replace"):
+            os.replace(tmp_skp, skp_path)
+        else:
+            if os.path.isfile(skp_path):
+                os.remove(skp_path)
+            os.rename(tmp_skp, skp_path)
+    finally:
+        if os.path.isfile(tmp_skp):
+            try:
+                os.remove(tmp_skp)
+            except Exception:
+                pass
+
+
+def embed_textures_into_skp(skp_path, stage_dir=None):
+    """Inject wood maps into a Rhino-exported .skp and scrub absolute temp paths.
+
+    Rhino often writes hasTexture=1 with path=/var/folders/.../np-skp-tex-*/np_tex*
+    without packing the image. SketchUp then fails after we delete the stage dir.
+    Every textured material.xml must use path=\"./file\" with that file present in
+    the same materials/<Name>/ folder. Cross-folder ../ links are not used — they
+    break in SketchUp. When too many folders share one map (export consolidation
+    missed), embed into the first few and leave the rest solid-coloured so the
+    file still opens without bloating to 60–90 MB.
     """
     if not skp_path or not os.path.isfile(skp_path) or not zipfile.is_zipfile(skp_path):
         return 0
 
     work = tempfile.mkdtemp(prefix="np-skp-embed-")
     embedded = 0
+    solidified = 0
     try:
         with zipfile.ZipFile(skp_path, "r") as zin:
             zin.extractall(work)
@@ -1110,12 +1300,28 @@ def embed_textures_into_skp(skp_path):
             xml_path = os.path.join(mat_dir, "material.xml")
             if not os.path.isdir(mat_dir) or not os.path.isfile(xml_path):
                 continue
-            source, filename = packaged_texture_for_sketchup_material(folder)
+            try:
+                existing = open(xml_path, "r").read()
+            except Exception:
+                existing = ""
+            source, filename = resolve_embed_source(folder, existing, stage_dir=stage_dir)
             if not source or not filename or not os.path.isfile(source):
+                # Scrub dangling external paths so SketchUp does not ask for temp files.
+                xml_image = material_xml_image_path(existing)
+                if xml_image and is_external_texture_path(xml_image):
+                    match = re.search(r'name="([^"]+)"', existing)
+                    mat_name = match.group(1) if match else folder
+                    rgb = image_average_rgb(None)
+                    try:
+                        open(xml_path, "w").write(
+                            sketchup_solid_material_xml(mat_name, rgb))
+                        solidified += 1
+                    except Exception:
+                        pass
                 continue
             key = texture_cache_key(source) or source
             groups.setdefault(key, []).append(
-                (folder, mat_dir, xml_path, source, filename, key))
+                (folder, mat_dir, xml_path, source, filename, existing))
 
         for key, items in groups.items():
             source = items[0][3]
@@ -1123,89 +1329,86 @@ def embed_textures_into_skp(skp_path):
             if source not in rgb_cache:
                 rgb_cache[source] = image_average_rgb(source)
             rgb = rgb_cache[source]
-            use_shared = len(items) > MAX_INLINE_EMBEDS_PER_SOURCE
-            canonical_image = None
-            if use_shared:
-                canonical_dir = items[0][1]
-                canonical_image = os.path.join(canonical_dir, filename)
-                try:
-                    shutil.copy2(source, canonical_image)
-                except Exception:
-                    continue
-                if not os.path.isfile(canonical_image) or os.path.getsize(canonical_image) < 32:
-                    continue
+            inline_limit = MAX_INLINE_EMBEDS_PER_SOURCE
+            if len(items) > inline_limit:
                 print(
-                    "SketchUp materials: {} folders share {}; embedding once in "
-                    "{} and linking the rest (keeps .skp small).".format(
-                        len(items), os.path.basename(key), items[0][0]))
+                    "SketchUp materials: {} folders share {}; embedding into "
+                    "first {} with ./{} and solidifying the rest (keeps .skp "
+                    "small; reopen after Force Update if grain is missing).".format(
+                        len(items), os.path.basename(key), inline_limit, filename))
 
-            for index, (_folder, mat_dir, xml_path, _source, filename, _key) in enumerate(items):
-                try:
-                    existing = open(xml_path, "r").read()
-                except Exception:
-                    existing = ""
+            for index, (_folder, mat_dir, xml_path, _source, filename, existing) in enumerate(items):
                 match = re.search(r'name="([^"]+)"', existing)
                 mat_name = match.group(1) if match else os.path.basename(mat_dir)
-                if use_shared:
-                    if index == 0:
-                        image_path = "./" + filename
-                    else:
-                        image_path = os.path.relpath(
-                            canonical_image, mat_dir).replace("\\", "/")
-                else:
-                    dest_image = os.path.join(mat_dir, filename)
+                if index >= inline_limit:
                     try:
-                        shutil.copy2(source, dest_image)
+                        open(xml_path, "w").write(
+                            sketchup_solid_material_xml(mat_name, rgb))
+                        solidified += 1
                     except Exception:
-                        continue
-                    if not os.path.isfile(dest_image) or os.path.getsize(dest_image) < 32:
-                        continue
-                    image_path = "./" + filename
+                        pass
+                    continue
+                dest_image = os.path.join(mat_dir, filename)
+                try:
+                    shutil.copy2(source, dest_image)
+                except Exception:
+                    continue
+                if not os.path.isfile(dest_image) or os.path.getsize(dest_image) < 32:
+                    continue
                 try:
                     open(xml_path, "w").write(
                         sketchup_textured_material_xml(
                             mat_name, filename, rgb, avg_color_u32(rgb),
-                            image_path=image_path))
+                            image_path="./" + filename))
                 except Exception:
                     continue
                 embedded += 1
 
-        if embedded <= 0:
+        if embedded <= 0 and solidified <= 0:
             return 0
 
-        fd, tmp_skp = tempfile.mkstemp(prefix="np-skp-", suffix=".skp")
-        os.close(fd)
-        try:
-            with zipfile.ZipFile(tmp_skp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-                for root, _dirs, files in os.walk(work):
-                    for name in files:
-                        full = os.path.join(root, name)
-                        rel = os.path.relpath(full, work).replace("\\", "/")
-                        zout.write(full, rel)
-            if hasattr(os, "replace"):
-                os.replace(tmp_skp, skp_path)
-            else:
-                if os.path.isfile(skp_path):
-                    os.remove(skp_path)
-                os.rename(tmp_skp, skp_path)
-        finally:
-            if os.path.isfile(tmp_skp):
-                try:
-                    os.remove(tmp_skp)
-                except Exception:
-                    pass
+        rewrite_skp_zip(work, skp_path)
         return embedded
     finally:
         product.remove_tree(work)
 
 
+def skp_lists_external_textures(skp_path):
+    """True if any material.xml still points outside the archive."""
+    if not skp_path or not zipfile.is_zipfile(skp_path):
+        return False
+    try:
+        with zipfile.ZipFile(skp_path, "r") as zin:
+            for name in zin.namelist():
+                if not name.endswith("material.xml"):
+                    continue
+                try:
+                    text = zin.read(name).decode("utf-8", "replace")
+                except Exception:
+                    continue
+                for path in re.findall(r'\bpath="([^"]+)"', text):
+                    if is_external_texture_path(path):
+                        return True
+                lower = text.lower()
+                if "np-skp-tex" in lower or "/var/folders/" in lower or "/private/var/" in lower:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 def validate_skp_staged(staged_path, out_path):
-    """Block promoting corrupt or texture-bloated SketchUp writes."""
+    """Block promoting corrupt, texture-bloated, or temp-linked SketchUp writes."""
     product.validate_staged_file(
         staged_path, out_path, min_bytes=64, max_bytes=MAX_REASONABLE_SKP_BYTES)
     if not zipfile.is_zipfile(staged_path):
         raise RuntimeError(
             "Staged SketchUp file for {} is not a valid zip/.skp — refusing to overwrite.".format(
+                os.path.basename(out_path)))
+    if skp_lists_external_textures(staged_path):
+        raise RuntimeError(
+            "Staged SketchUp file for {} still references external/temp texture "
+            "paths (np-skp-tex) — refusing to overwrite. Re-run after Force Update.".format(
                 os.path.basename(out_path)))
 
 
@@ -1230,12 +1433,15 @@ def write_skp(path):
                 raise product.ExportCancelled("Export command cancelled")
         raise RuntimeError("Rhino could not write the SketchUp file")
 
-    def do_write_and_embed():
-        with_clean_temp_names(do_write)
-        embedded = embed_textures_into_skp(path)
-        print(
-            "SketchUp materials: embedded texture(s) into {} material folder(s) "
-            "inside the .skp (Rhino Export leaves hasTexture=0).".format(embedded))
+    def do_write_and_embed(tex_dir):
+        def export_then_embed():
+            with_clean_temp_names(do_write)
+            embedded = embed_textures_into_skp(path, stage_dir=tex_dir)
+            print(
+                "SketchUp materials: embedded texture(s) into {} material folder(s) "
+                "inside the .skp (relative ./ paths only).".format(embedded))
+
+        with_wood_layers_consolidated(export_then_embed)
 
     with_textures_prepared(path, do_write_and_embed)
 

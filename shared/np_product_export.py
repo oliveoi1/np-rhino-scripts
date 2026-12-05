@@ -169,7 +169,9 @@ def clean_definition(idef, cache, temp_indices, include_object, suffix,
     rewrite_attributes: optional callable(obj) -> (ObjectAttributes, changed_bool).
     SketchUp passes a normalizer that prefers MaterialFromLayer when the object
     material is the same packaged wood map as the layer — never bake ByLayer onto
-    MaterialFromObject per face (that ballooned .skp size in 0.1.104).
+    MaterialFromObject per face (that ballooned .skp size in 0.1.104). SketchUp
+    export also consolidates layer material indices before Export so one wood map
+    does not become hundreds of materials/* folders.
     """
     if idef.Index in cache:
         return cache[idef.Index]

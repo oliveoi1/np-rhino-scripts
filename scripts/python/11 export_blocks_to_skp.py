@@ -3,14 +3,14 @@
 Export selected block instances to SketchUp (.skp) files.
 
 One file per distinct product block. Nested Rhino blocks stay nested (as
-SketchUp components); geometry is not exploded. Construction / setup content
-(helpers and objects on construction, SKU insertion or setout layers) is left
-out of the file so it does not show in SketchUp. File textures are omitted for
-the write (SketchUp still gets material colours) because Rhino 8 can abort when
-the SketchUp exporter hits a missing or unreadable texture. The origin of each
-file is the product's SKU insertion marker when it has one, else the block
-insertion point. Existing output files are replaced only after a new export
-succeeds.
+SketchUp components); geometry is not exploded. Construction helpers and
+insertion markers are left out of the file so they do not show in SketchUp.
+Setup layers are not turned off for the write (that made SketchUp drop most
+nested product geometry). File textures are omitted for the write (SketchUp
+still gets material colours) because Rhino 8 can abort when the SketchUp
+exporter hits a missing or unreadable texture. The origin of each file is the
+product's SKU insertion marker when it has one, else the block insertion
+point. Existing output files are replaced only after a new export succeeds.
 """
 
 import os
@@ -30,21 +30,31 @@ import np_product_export as product
 TEMP_SUFFIX = "__npskp__"
 TEMP_PATTERN = re.compile(r"__npskp__\d*$")
 PARK_SUFFIX = "__nporig__"
+INSERTION_MARKERS = set(["skuinsertionpt", "blkinsertionpt"])
 
 
 def include_object(obj):
-    """Keep nested product blocks; drop construction / setup content."""
-    layer = sc.doc.Layers[obj.Attributes.LayerIndex]
-    layer_path = layer.FullPath if layer else ""
+    """Keep nested product blocks and their geometry. Drop only construction
+    helpers and insertion markers so SketchUp does not show setup clutter."""
     if isinstance(obj, Rhino.DocObjects.InstanceObject):
         child = obj.InstanceDefinition
-        return child is not None and not product.is_construction_marker(
-            child.Name or "", layer_path)
-    return not product.is_construction_marker("", layer_path)
-
-
-def is_setup_layer(layer):
-    return product.is_construction_marker("", layer.FullPath if layer else "")
+        if child is None:
+            return False
+        name = (child.Name or "").lower()
+        if name in INSERTION_MARKERS or name in product.HELPER_BLOCKS:
+            return False
+        layer = sc.doc.Layers[obj.Attributes.LayerIndex]
+        layer_path = layer.FullPath if layer else ""
+        # Strict construction folders only — not every setout-related name —
+        # so real nested product parts are kept even if their layer naming is odd.
+        parts = layer_path.lower().split("::")
+        if any(p.startswith("np-construction") for p in parts):
+            return False
+        return True
+    layer = sc.doc.Layers[obj.Attributes.LayerIndex]
+    layer_path = layer.FullPath if layer else ""
+    parts = layer_path.lower().split("::")
+    return not any(p.startswith("np-construction") for p in parts)
 
 
 def rename_definition(idef, new_name):
@@ -151,26 +161,6 @@ def with_clean_temp_names(callback):
                 pass
 
 
-def with_setup_layers_off(callback):
-    """Turn construction / setup layers off for the write, then restore them."""
-    previous = []
-    try:
-        for layer in sc.doc.Layers:
-            if layer is None or layer.IsDeleted:
-                continue
-            previous.append((layer, layer.IsVisible))
-            if is_setup_layer(layer) and layer.IsVisible:
-                layer.IsVisible = False
-        return callback()
-    finally:
-        for layer, visible in previous:
-            try:
-                if layer is not None and not layer.IsDeleted:
-                    layer.IsVisible = visible
-            except Exception:
-                pass
-
-
 def write_skp(path):
     options = Rhino.FileIO.FileSkpWriteOptions()
     options.ExportPlanarRegionsAsPolygons = True
@@ -187,9 +177,7 @@ def write_skp(path):
         if not os.path.isfile(path) or os.path.getsize(path) < 64:
             raise RuntimeError("SketchUp export did not produce a usable file")
 
-    # Clear textures first: a bad texture path aborts Rhino inside ExportSelected.
-    with_file_textures_cleared(
-        lambda: with_clean_temp_names(lambda: with_setup_layers_off(do_write)))
+    with_file_textures_cleared(lambda: with_clean_temp_names(do_write))
 
 
 def export_instance(inst_id, out_path):

@@ -8,15 +8,13 @@ insertion markers are left out of the file so they do not show in SketchUp.
 Setup layers are not turned off for the write (that made SketchUp drop most
 nested product geometry).
 
-Materials: NP-Maple and friends often link JPEG maps on Google Drive paths
-with spaces. Rhino's SketchUp writer (OpenImageIO) fails on those paths and
-SketchUp falls back to the material diffuse (cyan for NP-Maple). For the write
-we copy every usable map to a local temp folder beside the staged .skp using
-simple ASCII names (no spaces), prefer the packaged materials/ copy when the
-Drive file cannot be read, and point classic bitmap + PBR_BaseColor +
-RenderMaterial child Filename at that local file so Export embeds grain.
-Unsafe formats are re-encoded to PNG when possible. Original material links
-are restored after the write.
+Materials: Rhino 8's SketchUp Export writes colour-only materials
+(hasTexture="0") even when classic/PBR FileName points at a real local JPEG —
+confirmed on Warehouse NP-Maple. After Export we open the .skp (zip) and inject
+the packaged maple / plywood-edge images into every matching materials/*
+folder, rewriting material.xml to hasTexture="1" the same way SketchUp-authored
+files store grain. That is what actually puts wood in the file; FileName
+prep alone cannot.
 
 The origin of each file is the product's SKU insertion marker when it has one,
 else the block insertion point. If a file with that name already exists, it is
@@ -29,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 import Rhino
 import rhinoscriptsyntax as rs
@@ -875,8 +874,168 @@ def path_for_rhino_command(full_path):
     return full_path.replace("\\", "/")
 
 
+def image_average_rgb(path, fallback=(230, 193, 158)):
+    """Sample a texture for SketchUp material.xml colour / avgColor."""
+    try:
+        from System.Drawing import Bitmap
+        bitmap = Bitmap(path)
+        try:
+            width = max(1, int(bitmap.Width))
+            height = max(1, int(bitmap.Height))
+            step_x = max(1, width // 16)
+            step_y = max(1, height // 16)
+            total_r = total_g = total_b = count = 0
+            y = 0
+            while y < height:
+                x = 0
+                while x < width:
+                    c = bitmap.GetPixel(x, y)
+                    total_r += int(c.R)
+                    total_g += int(c.G)
+                    total_b += int(c.B)
+                    count += 1
+                    x += step_x
+                y += step_y
+            if count:
+                return (
+                    max(0, min(255, total_r // count)),
+                    max(0, min(255, total_g // count)),
+                    max(0, min(255, total_b // count)),
+                )
+        finally:
+            bitmap.Dispose()
+    except Exception:
+        pass
+    return fallback
+
+
+def avg_color_u32(rgb):
+    r, g, b = rgb
+    return 0xFF000000 | (int(r) << 16) | (int(g) << 8) | int(b)
+
+
+def sketchup_textured_material_xml(name, filename, rgb, avg):
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="no" ?>\n'
+        '<materialDocument xmlns="http://sketchup.google.com/schemas/sketchup/1.0/material" '
+        'xmlns:mat="http://sketchup.google.com/schemas/sketchup/1.0/material">\n'
+        '  <mat:material name="{name}" type="1" workflow="0" colorRed="{r}" colorGreen="{g}" '
+        'colorBlue="{b}" colorizeType="0" trans="1" useTrans="0" hasTexture="1">\n'
+        '    <mat:texture textureFilename="{filename}" xScale="48" yScale="48" avgColor="{avg}">\n'
+        '      <mat:images>\n'
+        '        <mat:image id="1" path="./{filename}" file_name="{filename}" />\n'
+        '      </mat:images>\n'
+        '    </mat:texture>\n'
+        '  </mat:material>\n'
+        '</materialDocument>\n'
+    ).format(name=name, filename=filename, r=rgb[0], g=rgb[1], b=rgb[2], avg=avg)
+
+
+def packaged_texture_for_sketchup_material(folder_name):
+    """Map a materials/<folder> name from an exported .skp to a packaged image."""
+    if not folder_name:
+        return None, None
+    base = re.sub(r"_\d+$", "", folder_name)
+    for candidate in (folder_name, base):
+        path = guess_packaged_texture(candidate)
+        if not path:
+            continue
+        ext = texture_extension(path)
+        low = candidate.lower()
+        compact = re.sub(r"[^a-z0-9]+", "", low)
+        if "maple" in low or "maple" in compact:
+            return path, "maple{}".format(ext if ext else ".jpg")
+        if "edge" in low or "edge" in compact:
+            return path, "plywood_edge{}".format(ext if ext else ".png")
+        return path, "texture{}".format(ext if ext else ".jpg")
+    return None, None
+
+
+def embed_textures_into_skp(skp_path):
+    """Inject packaged wood maps into a Rhino-exported .skp (zip).
+
+    Rhino's SketchUp writer emits hasTexture=\"0\" colour-only materials even when
+    Material.FileName is a valid local JPEG. SketchUp-authored files store the
+    image under materials/<Name>/ and set hasTexture=\"1\". We rewrite the zip
+    the same way after Export.
+    """
+    if not skp_path or not os.path.isfile(skp_path) or not zipfile.is_zipfile(skp_path):
+        return 0
+
+    work = tempfile.mkdtemp(prefix="np-skp-embed-")
+    embedded = 0
+    try:
+        with zipfile.ZipFile(skp_path, "r") as zin:
+            zin.extractall(work)
+        materials_root = os.path.join(work, "materials")
+        if not os.path.isdir(materials_root):
+            return 0
+
+        rgb_cache = {}
+        for folder in os.listdir(materials_root):
+            mat_dir = os.path.join(materials_root, folder)
+            xml_path = os.path.join(mat_dir, "material.xml")
+            if not os.path.isdir(mat_dir) or not os.path.isfile(xml_path):
+                continue
+            source, filename = packaged_texture_for_sketchup_material(folder)
+            if not source or not filename or not os.path.isfile(source):
+                continue
+            if source not in rgb_cache:
+                rgb_cache[source] = image_average_rgb(source)
+            rgb = rgb_cache[source]
+            try:
+                existing = open(xml_path, "r").read()
+            except Exception:
+                existing = ""
+            match = re.search(r'name="([^"]+)"', existing)
+            mat_name = match.group(1) if match else folder
+            dest_image = os.path.join(mat_dir, filename)
+            try:
+                shutil.copy2(source, dest_image)
+            except Exception:
+                continue
+            if not os.path.isfile(dest_image) or os.path.getsize(dest_image) < 32:
+                continue
+            try:
+                open(xml_path, "w").write(
+                    sketchup_textured_material_xml(
+                        mat_name, filename, rgb, avg_color_u32(rgb)))
+            except Exception:
+                continue
+            embedded += 1
+
+        if embedded <= 0:
+            return 0
+
+        fd, tmp_skp = tempfile.mkstemp(prefix="np-skp-", suffix=".skp",
+                                      dir=os.path.dirname(skp_path) or None)
+        os.close(fd)
+        try:
+            with zipfile.ZipFile(tmp_skp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for root, _dirs, files in os.walk(work):
+                    for name in files:
+                        full = os.path.join(root, name)
+                        rel = os.path.relpath(full, work).replace("\\", "/")
+                        zout.write(full, rel)
+            if hasattr(os, "replace"):
+                os.replace(tmp_skp, skp_path)
+            else:
+                if os.path.isfile(skp_path):
+                    os.remove(skp_path)
+                os.rename(tmp_skp, skp_path)
+        finally:
+            if os.path.isfile(tmp_skp):
+                try:
+                    os.remove(tmp_skp)
+                except Exception:
+                    pass
+        return embedded
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def write_skp(path):
-    """Export via Rhino's Export command with extracted safe material textures."""
+    """Export via Rhino Export, then inject wood textures into the .skp zip."""
 
     def do_write():
         cmd_path = path_for_rhino_command(os.path.normpath(path))
@@ -896,7 +1055,14 @@ def write_skp(path):
                 raise product.ExportCancelled("Export command cancelled")
         raise RuntimeError("Rhino could not write the SketchUp file")
 
-    with_textures_prepared(path, lambda: with_clean_temp_names(do_write))
+    def do_write_and_embed():
+        with_clean_temp_names(do_write)
+        embedded = embed_textures_into_skp(path)
+        print(
+            "SketchUp materials: embedded texture(s) into {} material folder(s) "
+            "inside the .skp (Rhino Export leaves hasTexture=0).".format(embedded))
+
+    with_textures_prepared(path, do_write_and_embed)
 
 
 def export_instance(inst_id, out_path):

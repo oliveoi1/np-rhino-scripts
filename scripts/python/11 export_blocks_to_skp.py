@@ -6,18 +6,24 @@ One file per distinct product block. Nested Rhino blocks stay nested (as
 SketchUp components); geometry is not exploded. Construction helpers and
 insertion markers are left out of the file so they do not show in SketchUp.
 Setup layers are not turned off for the write (that made SketchUp drop most
-nested product geometry). Materials and textures are written the same way as
-the old SketchUp export (Rhino's Export command), with texture paths resolved
-to absolute files first so relative links still come through. Missing texture
-paths are cleared only for the write (Rhino 8 can abort on those). The origin
-of each file is the product's SKU insertion marker when it has one, else the
-block insertion point. If a file with that name already exists, it is
+nested product geometry).
+
+Materials keep their Rhino colours. Texture images are re-encoded to temporary
+PNG files for the write: Rhino 8's SketchUp exporter can hard-crash inside
+OpenImageIO on some linked formats even when the file exists. Missing or
+unconvertible textures are cleared only for the write. Original material paths
+are restored afterwards.
+
+The origin of each file is the product's SKU insertion marker when it has one,
+else the block insertion point. If a file with that name already exists, it is
 overwritten after the new export succeeds.
 """
 
 import os
 import re
+import shutil
 import sys
+import tempfile
 
 import Rhino
 import rhinoscriptsyntax as rs
@@ -121,12 +127,42 @@ def resolve_texture_path(filename):
     return None
 
 
+def encode_texture_png(source_path, temp_dir, mat_index, texture_type):
+    """Re-encode a texture to PNG so the SketchUp writer does not hit OpenImageIO
+    formats that abort Rhino. Returns the PNG path, or None when conversion fails."""
+    try:
+        from System.Drawing import Bitmap
+        from System.Drawing.Imaging import ImageFormat
+    except Exception:
+        return None
+    try:
+        bitmap = Bitmap(source_path)
+    except Exception:
+        return None
+    try:
+        if bitmap.Width < 1 or bitmap.Height < 1:
+            return None
+        out_path = os.path.join(
+            temp_dir, "mat{}_tex{}.png".format(mat_index, int(texture_type)))
+        bitmap.Save(out_path, ImageFormat.Png)
+        if os.path.isfile(out_path) and os.path.getsize(out_path) >= 32:
+            return out_path
+    except Exception:
+        return None
+    finally:
+        try:
+            bitmap.Dispose()
+        except Exception:
+            pass
+    return None
+
+
 def with_textures_prepared(callback):
-    """Resolve relative texture links to absolute paths for the write. Clear
-    only paths that still cannot be found — those abort Rhino's SketchUp writer.
-    Original paths are restored afterwards."""
+    """Point materials at temporary PNG textures for the write. Clear only links
+    that cannot be resolved or converted. Restore original paths afterwards."""
     backups = []
     types = texture_types()
+    temp_dir = tempfile.mkdtemp(prefix=".np-skp-tex-")
     try:
         for index in range(sc.doc.Materials.Count):
             mat = sc.doc.Materials[index]
@@ -145,11 +181,10 @@ def with_textures_prepared(callback):
                 if not filename:
                     continue
                 resolved = resolve_texture_path(filename)
-                if resolved:
-                    if os.path.normcase(os.path.normpath(resolved)) == os.path.normcase(
-                            os.path.normpath(filename)):
-                        continue
-                    texture.FileName = resolved
+                safe_path = encode_texture_png(
+                    resolved, temp_dir, index, texture_type) if resolved else None
+                if safe_path:
+                    texture.FileName = safe_path
                     if mat.SetTexture(texture, texture_type):
                         changes.append((texture_type, filename))
                         changed = True
@@ -173,6 +208,7 @@ def with_textures_prepared(callback):
                 sc.doc.Materials.Modify(mat, index, True)
             except Exception:
                 pass
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def with_clean_temp_names(callback):
@@ -222,8 +258,7 @@ def path_for_rhino_command(full_path):
 
 
 def write_skp(path):
-    """Use Rhino's Export command — same path that used to embed wood textures —
-    after preparing material texture paths."""
+    """Export via Rhino's Export command after swapping textures to safe PNGs."""
 
     def do_write():
         cmd_path = path_for_rhino_command(os.path.normpath(path))

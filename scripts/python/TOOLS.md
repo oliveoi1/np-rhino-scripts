@@ -523,7 +523,7 @@ Run tools from the **NP** launcher (`np_launcher.py`) or the **NPP** tool panel 
 
 **Overwrite:** An existing `.skp` with the same name is overwritten after the new export succeeds.
 
-**Materials:** Uses Rhino's Export command (same path as the older SketchUp tool) so wood and other finishes embed like before. Relative texture links are resolved against the model folder for the write; missing texture paths are cleared only then, because those make Rhino 8 quit hard.
+**Materials:** Uses Rhino's Export command. Linked textures are re-encoded to temporary PNGs for the write (Rhino 8 can quit hard inside OpenImageIO on some original formats). Missing or unconvertible textures are cleared only for that write; original material links in the Rhino file are left as they were.
 
 ---
 

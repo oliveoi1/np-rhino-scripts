@@ -8,12 +8,12 @@ insertion markers are left out of the file so they do not show in SketchUp.
 Setup layers are not turned off for the write (that made SketchUp drop most
 nested product geometry).
 
-Materials: Rhino 8's SketchUp writer can hard-crash inside OpenImageIO on
-linked texture files. For the write, every material keeps a solid diffuse
-colour (from Physically Based base colour or the material diffuse) and all
-file textures are cleared. Nested product structure is unchanged. Original
-materials in the Rhino file are restored after the write. This is colour in
-SketchUp without wood-grain maps — stable, and not the default beige wash.
+Materials: texture paths are resolved to absolute files for the write.
+JPEG/PNG maps that exist (e.g. NP-Maple wood grain) stay linked so Rhino's
+Export can embed them. Missing paths and unsafe formats (TIFF/HDR/EXR) are
+cleared only for the write — those previously crashed OpenImageIO. PBR base-
+colour maps are copied onto the classic bitmap slot SketchUp reads. Original
+materials in the Rhino file are restored after the write.
 
 The origin of each file is the product's SKU insertion marker when it has one,
 else the block insertion point. If a file with that name already exists, it is
@@ -22,7 +22,9 @@ overwritten after the new export succeeds.
 
 import os
 import re
+import shutil
 import sys
+import tempfile
 
 import Rhino
 import rhinoscriptsyntax as rs
@@ -40,6 +42,11 @@ TEMP_SUFFIX = "__npskp__"
 TEMP_PATTERN = re.compile(r"__npskp__\d*$")
 PARK_SUFFIX = "__nporig__"
 INSERTION_MARKERS = set(["skuinsertionpt", "blkinsertionpt"])
+
+# Formats SketchUp/Rhino Export reliably embed. Prefer keeping these intact.
+SAFE_TEXTURE_EXTENSIONS = set([".jpg", ".jpeg", ".png"])
+# Formats that previously hard-crashed Rhino 8's SketchUp writer via OpenImageIO.
+UNSAFE_TEXTURE_EXTENSIONS = set([".tif", ".tiff", ".hdr", ".exr", ".tx"])
 
 
 def include_object(obj):
@@ -122,6 +129,122 @@ def material_solid_colour(mat):
         return Color.FromArgb(255, 220, 220, 220)
 
 
+def document_search_dirs():
+    dirs = []
+    if sc.doc.Path:
+        dirs.append(os.path.dirname(sc.doc.Path))
+    try:
+        working = Rhino.ApplicationSettings.FileSettings.WorkingFolder
+        if working:
+            dirs.append(working)
+    except Exception:
+        pass
+    try:
+        for path in Rhino.ApplicationSettings.FileSettings.GetSearchPaths() or []:
+            if path:
+                dirs.append(path)
+    except Exception:
+        pass
+    # Shared NP materials folder next to this install.
+    materials_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "materials"))
+    if os.path.isdir(materials_dir):
+        dirs.append(materials_dir)
+    seen = set()
+    ordered = []
+    for folder in dirs:
+        try:
+            key = os.path.normcase(os.path.abspath(folder))
+        except Exception:
+            continue
+        if key in seen or not os.path.isdir(folder):
+            continue
+        seen.add(key)
+        ordered.append(folder)
+    return ordered
+
+
+def resolve_texture_path(filename):
+    """Turn a Rhino texture link into an absolute file path when possible."""
+    filename = (filename or "").strip().strip('"')
+    if not filename:
+        return None
+    candidates = [filename, os.path.expanduser(filename)]
+    for folder in document_search_dirs():
+        candidates.append(os.path.join(folder, filename))
+        candidates.append(os.path.join(folder, os.path.basename(filename)))
+    try:
+        found = sc.doc.FindFile(filename)
+        if found:
+            candidates.append(found)
+    except Exception:
+        pass
+    for candidate in candidates:
+        try:
+            if candidate and os.path.isfile(candidate) and os.path.getsize(candidate) >= 32:
+                return os.path.abspath(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def texture_extension(path):
+    return os.path.splitext(path or "")[1].lower()
+
+
+def is_safe_texture(path):
+    return texture_extension(path) in SAFE_TEXTURE_EXTENSIONS
+
+
+def is_unsafe_texture(path):
+    return texture_extension(path) in UNSAFE_TEXTURE_EXTENSIONS
+
+
+def copy_texture_beside_export(source_path, stage_dir, mat_index, texture_type):
+    """Copy a safe texture next to the staged .skp so Export can embed it."""
+    if not source_path or not stage_dir:
+        return None
+    ext = texture_extension(source_path)
+    if ext not in SAFE_TEXTURE_EXTENSIONS:
+        return None
+    dest = os.path.join(
+        stage_dir, "mat{}_tex{}{}".format(mat_index, int(texture_type), ext))
+    try:
+        shutil.copy2(source_path, dest)
+        if os.path.isfile(dest) and os.path.getsize(dest) >= 32:
+            return dest
+    except Exception:
+        pass
+    return None
+
+
+def sync_pbr_base_color_to_bitmap(mat):
+    """Physically Based materials keep the wood map on PBR_BaseColor; SketchUp
+    reads the classic bitmap slot first. Copy the path across when needed."""
+    try:
+        bitmap = mat.GetBitmapTexture()
+        if bitmap is not None and (getattr(bitmap, "FileName", None) or "").strip():
+            return False
+    except Exception:
+        pass
+    pbr_type = getattr(Rhino.DocObjects.TextureType, "PBR_BaseColor", None)
+    if pbr_type is None:
+        return False
+    try:
+        texture = mat.GetTexture(pbr_type)
+    except Exception:
+        texture = None
+    filename = ""
+    if texture is not None:
+        filename = (getattr(texture, "FileName", None) or "").strip()
+    if not filename:
+        return False
+    try:
+        return bool(mat.SetBitmapTexture(filename))
+    except Exception:
+        return False
+
+
 def snapshot_material(mat):
     """Capture diffuse + every file texture so we can restore after the write."""
     textures = []
@@ -155,36 +278,85 @@ def restore_material(mat, snapshot):
             pass
 
 
-def with_solid_colours_for_sketchup(callback):
-    """Clear file textures and bake solid diffuse colours for a crash-free SKP
-    write. Nested blocks are untouched. Materials are restored afterwards."""
+def with_textures_prepared(export_path, callback):
+    """Resolve and keep safe JPEG/PNG textures for the SketchUp write.
+
+    Absolute paths (and a copy beside the staged .skp) let Rhino embed maps
+    like NP-Maple. Missing and unsafe formats are cleared for the write only.
+    Materials are restored afterwards.
+    """
     backups = []
-    coloured = 0
+    types = texture_types()
+    stage_dir = os.path.dirname(export_path) if export_path else None
+    tex_dir = None
+    kept = 0
     cleared = 0
+    synced = 0
     try:
+        if stage_dir and os.path.isdir(stage_dir):
+            tex_dir = tempfile.mkdtemp(prefix=".np-skp-tex-", dir=stage_dir)
         for index in range(sc.doc.Materials.Count):
             mat = sc.doc.Materials[index]
             if mat is None:
                 continue
             snap = snapshot_material(mat)
             backups.append((index, snap))
-            solid = material_solid_colour(mat)
+
+            # Diffuse colour remains a fallback when a material has no map.
             try:
-                mat.DiffuseColor = solid
+                mat.DiffuseColor = material_solid_colour(mat)
             except Exception:
                 pass
-            for texture_type, filename in snap["textures"]:
+
+            if sync_pbr_base_color_to_bitmap(mat):
+                synced += 1
+                sc.doc.Materials.Modify(mat, index, True)
+                mat = sc.doc.Materials[index]
+
+            for texture_type in types:
+                try:
+                    texture = mat.GetTexture(texture_type)
+                except Exception:
+                    texture = None
+                if texture is None:
+                    continue
+                filename = (getattr(texture, "FileName", None) or "").strip()
                 if not filename:
                     continue
-                try:
-                    if mat.SetTexture(Rhino.DocObjects.Texture(), texture_type):
-                        cleared += 1
-                except Exception:
-                    pass
+
+                resolved = resolve_texture_path(filename)
+                if not resolved or is_unsafe_texture(resolved):
+                    try:
+                        if mat.SetTexture(Rhino.DocObjects.Texture(), texture_type):
+                            cleared += 1
+                    except Exception:
+                        pass
+                    continue
+
+                # Prefer keeping real JPEG/PNG files; point Export at a copy
+                # beside the staged .skp when possible, else the absolute original.
+                write_path = resolved
+                if is_safe_texture(resolved):
+                    copied = copy_texture_beside_export(
+                        resolved, tex_dir, index, texture_type)
+                    if copied:
+                        write_path = copied
+
+                if os.path.normcase(os.path.normpath(write_path)) != os.path.normcase(
+                        os.path.normpath(filename)):
+                    texture.FileName = write_path
+                    try:
+                        if mat.SetTexture(texture, texture_type):
+                            kept += 1
+                    except Exception:
+                        pass
+                else:
+                    kept += 1
+
             sc.doc.Materials.Modify(mat, index, True)
-            coloured += 1
-        print("SketchUp materials: {} solid colour(s), {} texture link(s) cleared "
-              "for the write (restored after).".format(coloured, cleared))
+
+        print("SketchUp materials: {} texture(s) linked, {} cleared, {} PBR map(s) "
+              "copied to bitmap (restored after write).".format(kept, cleared, synced))
         return callback()
     finally:
         for index, snap in backups:
@@ -196,6 +368,8 @@ def with_solid_colours_for_sketchup(callback):
                 sc.doc.Materials.Modify(mat, index, True)
             except Exception:
                 pass
+        if tex_dir:
+            shutil.rmtree(tex_dir, ignore_errors=True)
 
 
 def with_clean_temp_names(callback):
@@ -245,7 +419,7 @@ def path_for_rhino_command(full_path):
 
 
 def write_skp(path):
-    """Export via Rhino's Export command with solid material colours only."""
+    """Export via Rhino's Export command with resolved safe material textures."""
 
     def do_write():
         cmd_path = path_for_rhino_command(os.path.normpath(path))
@@ -265,7 +439,7 @@ def write_skp(path):
                 raise product.ExportCancelled("Export command cancelled")
         raise RuntimeError("Rhino could not write the SketchUp file")
 
-    with_solid_colours_for_sketchup(lambda: with_clean_temp_names(do_write))
+    with_textures_prepared(path, lambda: with_clean_temp_names(do_write))
 
 
 def export_instance(inst_id, out_path):

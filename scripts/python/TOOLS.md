@@ -523,7 +523,7 @@ Run tools from the **NP** launcher (`np_launcher.py`) or the **NPP** tool panel 
 
 **Overwrite:** An existing `.skp` with the same name is overwritten after the new export succeeds.
 
-**Materials:** Uses Rhino's Export command. File textures are cleared for the write only (Rhino 8 can quit hard inside OpenImageIO on linked maps). Each material keeps a solid diffuse colour from its Physically Based base colour or material diffuse, so SketchUp gets maple / steel / edge colours instead of one default beige. Nested blocks stay nested. Original materials in the Rhino file are restored after. Wood-grain image maps are not embedded.
+**Materials:** Uses Rhino's Export command. Texture paths are resolved to absolute files for the write; existing JPEG/PNG maps (e.g. NP-Maple wood grain) stay linked so they embed in the `.skp`. Missing paths and unsafe formats (TIFF/HDR/EXR) are cleared only for the write — those can crash OpenImageIO. PBR base-colour maps are copied onto the classic bitmap slot SketchUp reads. Diffuse colour from PBR/material remains as a fallback. Nested blocks stay nested. Original materials in the Rhino file are restored after.
 
 ---
 

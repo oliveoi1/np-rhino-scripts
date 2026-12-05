@@ -512,7 +512,7 @@ Run tools from the **NP** launcher (`np_launcher.py`) or the **NPP** tool panel 
 
 **What it does:** Exports each distinct product block to its own `.skp` file named after the block, with the product's SKU insertion point at the origin when present. Nested Rhino blocks stay nested as SketchUp components (geometry is not exploded). Made for orbitable / layout use in SketchUp.
 
-**What goes into the file:** The whole product, including nested blocks. Construction markers (`hole_insert`, `caminsert`, `flipper_insert`, and blocks on construction / SKU / setout layers) are skipped only as standalone exports when they appear in the selection; inside a product they stay put.
+**What goes into the file:** The product and its nested blocks. Construction / setup content is left out: helpers (`hole_insert`, `caminsert`, `flipper_insert`) and anything on construction, SKU insertion or setout layers, so those do not show when the file is opened in SketchUp. The same helpers are also skipped as standalone exports when they appear in the selection.
 
 **Usage:**
 1. Run **Export Blocks to SketchUp** in Rhino 8.

@@ -521,6 +521,8 @@ Run tools from the **NP** launcher (`np_launcher.py`) or the **NPP** tool panel 
 
 **Requires:** SketchUp export available in Rhino 8.
 
+**Overwrite:** An existing `.skp` with the same name is overwritten after the new export succeeds.
+
 **Materials:** SketchUp gets material colours. File textures are left out of the write on purpose — Rhino 8 can quit hard when the SketchUp exporter hits a missing or unreadable texture.
 
 ---
@@ -545,7 +547,7 @@ Run tools from the **NP** launcher (`np_launcher.py`) or the **NPP** tool panel 
 
 **What goes into the file:** Only solids, surfaces and the nested blocks that contain them. Left out: construction markers (`hole_insert`, `caminsert`, `flipper_insert`, and any nested block on a construction, SKU insertion or setout layer, so `SKUInsertionPt` and `BlkInsertionPt` too), text, curves, points and meshes. STEP cannot hold text, and Rhino stops on a warning dialog for each file that has any; every SKU block has the "S" of its `SKUInsertionPt` marker, so an unfiltered batch would stop at every product. The filtering is done on temporary block definitions (`<name>__npstep__`) that are deleted straight after; the real blocks are never changed, and the suffix is taken out of the file so parts keep their names.
 
-Otherwise it works like 11a: one file per distinct block (repeated instances are skipped), markers selected by themselves are not exported, an existing file is replaced only after the new export has succeeded, and Esc stops the run. A block with no solids or surfaces in it is skipped and listed in the summary.
+Otherwise it works like 11a: one file per distinct block (repeated instances are skipped), markers selected by themselves are not exported, an existing `.step` is overwritten after the new export has succeeded, and Esc stops the run. A block with no solids or surfaces in it is skipped and listed in the summary.
 
 **Usage:**
 1. Run the tool, then select the **block instances** to export. Selecting everything in the file is fine: each distinct block is exported once, and nested blocks are not exported separately.

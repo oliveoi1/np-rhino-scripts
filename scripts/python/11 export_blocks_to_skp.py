@@ -10,7 +10,8 @@ nested product geometry). File textures are omitted for the write (SketchUp
 still gets material colours) because Rhino 8 can abort when the SketchUp
 exporter hits a missing or unreadable texture. The origin of each file is the
 product's SKU insertion marker when it has one, else the block insertion
-point. Existing output files are replaced only after a new export succeeds.
+point. If a file with that name already exists, it is overwritten after the
+new export succeeds.
 """
 
 import os

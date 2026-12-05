@@ -1,3 +1,4 @@
+#! python 3
 """
 Export selected block instances to STEP (.step) files.
 
@@ -13,8 +14,8 @@ noise to whoever receives the file. Only solids, surfaces and the nested blocks
 that contain them are written. The stripping happens on temporary block
 definitions; the real blocks are never touched. The origin of each file is the
 product's SKU insertion marker (the nested block SKUInsertionPt) when it has
-one, else the block insertion point. Existing output files are replaced only
-after a new export succeeds.
+one, else the block insertion point. If a file with that name already exists,
+it is overwritten after the new export succeeds.
 """
 
 import os

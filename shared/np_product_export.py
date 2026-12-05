@@ -97,14 +97,22 @@ def plan_exports(objs):
 
 
 def replace_export(staged_path, out_path):
+    """Move the staged export onto out_path, always replacing an existing file."""
     if hasattr(os, "replace"):
         os.replace(staged_path, out_path)
-    elif os.name == "nt" and os.path.exists(out_path):
-        # IronPython on Windows does not expose os.replace.
-        from System.IO import File
-        File.Replace(staged_path, out_path, None)
-    else:
-        os.rename(staged_path, out_path)
+        return
+    # IronPython 2 has no os.replace; remove the destination first so rename
+    # can overwrite on macOS and Windows alike.
+    if os.path.isfile(out_path):
+        os.remove(out_path)
+    if os.name == "nt":
+        try:
+            from System.IO import File
+            File.Move(staged_path, out_path)
+            return
+        except Exception:
+            pass
+    os.rename(staged_path, out_path)
 
 
 def temp_definition_name(name, suffix):

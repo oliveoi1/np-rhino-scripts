@@ -26,6 +26,14 @@ with zipfile alone dropped that header and SketchUp opened with
 "This does not appear to be a SketchUp model!". Texture inject now rewrites
 only the zip body and prepends the original Rhino header; exports without
 that header are refused.
+0.1.111: SketchUp "file integrity" / validity after 0.1.110 was not a zip CRC
+issue — Details showed "The camera for CViewPage (…) is not valid". Rhino was
+exporting NamedViews whose CameraTarget is ON_UNSET_VALUE (-1.234321e+308) and
+ortho height Inf (e.g. SK1 / Scene 2). Those land in model.dat unchanged by the
+texture rewrite. Export now suspends NamedViews for the SketchUp write, refuses
+files whose model.dat still contains Rhino unset doubles, and when reinjecting
+textures copies through unchanged zip members (including model.dat) with their
+original compressed bytes / ZipInfo instead of recompressing everything.
 
 The origin of each file is the product's SKU insertion marker when it has one,
 else the block insertion point. If a file with that name already exists, it is
@@ -35,10 +43,12 @@ overwritten after the new export succeeds.
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 
 try:
     import importlib
@@ -1260,6 +1270,74 @@ def with_wood_layers_consolidated(callback):
                 pass
 
 
+# Rhino ON_UNSET_VALUE as little-endian IEEE754 (matches exported model.dat).
+RHINO_UNSET_DOUBLE_LE = struct.pack("<d", -1.23432101234321e308)
+
+
+def with_named_views_suspended(callback):
+    """Remove NamedViews for SketchUp Export, then restore them.
+
+    Rhino exports every NamedView as a SketchUp CViewPage. Views whose camera
+    target is ON_UNSET_VALUE (common for half-baked assembly scenes like SK1 /
+    Scene 2) make SketchUp report: \"The camera for CViewPage is not valid\".
+    Product SKPs do not need those scenes — suspend the table for Export only.
+    """
+    table = getattr(sc.doc, "NamedViews", None)
+    if table is None:
+        return callback()
+
+    saved = []
+    try:
+        count = int(table.Count)
+    except Exception:
+        count = 0
+    for index in range(count):
+        try:
+            info = table[index]
+        except Exception:
+            continue
+        try:
+            saved.append(Rhino.DocObjects.ViewInfo(info))
+        except Exception:
+            try:
+                saved.append(info)
+            except Exception:
+                pass
+
+    removed = 0
+    try:
+        while True:
+            try:
+                remaining = int(table.Count)
+            except Exception:
+                break
+            if remaining <= 0:
+                break
+            try:
+                ok = table.Delete(0)
+            except Exception:
+                ok = False
+            if not ok:
+                if hasattr(table, "Clear"):
+                    try:
+                        table.Clear()
+                    except Exception:
+                        pass
+                break
+            removed += 1
+        if removed:
+            print(
+                "SketchUp export: suspended {} NamedView(s) so SketchUp does "
+                "not inherit invalid scene cameras.".format(removed))
+        return callback()
+    finally:
+        for info in saved:
+            try:
+                table.Add(info)
+            except Exception:
+                pass
+
+
 def skp_container_prefix(data):
     """Bytes before the ZIP local-file header (SketchUp Model / VFF), or empty."""
     if not data:
@@ -1283,6 +1361,20 @@ def skp_has_sketchup_header(path):
         head.startswith(b"\xff\xfe\xff\x0e")
         and b"S\x00k\x00e\x00t\x00c\x00h\x00U\x00p" in head
     )
+
+
+def skp_has_unset_camera_markers(path):
+    """True when model.dat still contains Rhino ON_UNSET doubles (bad CViewPage)."""
+    if not path or not os.path.isfile(path) or not zipfile.is_zipfile(path):
+        return False
+    try:
+        with zipfile.ZipFile(path, "r") as zin:
+            if "model.dat" not in zin.namelist():
+                return False
+            data = zin.read("model.dat")
+    except Exception:
+        return False
+    return RHINO_UNSET_DOUBLE_LE in data
 
 
 def _skp_work_members(work_dir):
@@ -1315,6 +1407,159 @@ def _skp_member_order(skp_path, members):
     return ordered
 
 
+def _zip_local_record_slice(archive_bytes, info, next_header_offset):
+    """Return the original local-file record bytes for info (header + payload).
+
+    ZipInfo.header_offset is relative to the start of the .skp file (including
+    the SketchUp Model / VFF prefix), not to the first PK.
+    """
+    start = int(info.header_offset)
+    if next_header_offset is None:
+        cd = archive_bytes.find(b"PK\x01\x02", start + 30)
+        end = cd if cd > start else len(archive_bytes)
+    else:
+        end = int(next_header_offset)
+    if start < 0 or end <= start or end > len(archive_bytes):
+        return None
+    record = archive_bytes[start:end]
+    if not record.startswith(b"PK\x03\x04"):
+        return None
+    return record
+
+
+def _write_zip_from_records(path, records):
+    """Write a zip from local-file records + a rebuilt central directory."""
+    parts = []
+    central = []
+    offset = 0
+    for filename, record, info in records:
+        parts.append(record)
+        name_bytes = filename.encode("utf-8")
+        # Parse local header sizes so CD matches the record we just wrote.
+        name_len = struct.unpack_from("<H", record, 26)[0]
+        extra_len = struct.unpack_from("<H", record, 28)[0]
+        # Prefer CRC/sizes from the local header when data-descriptor bit is clear.
+        flag = struct.unpack_from("<H", record, 6)[0]
+        method = struct.unpack_from("<H", record, 8)[0]
+        if flag & 0x08:
+            crc = int(info.CRC) & 0xFFFFFFFF
+            comp_size = int(info.compress_size)
+            file_size = int(info.file_size)
+        else:
+            crc = struct.unpack_from("<I", record, 14)[0]
+            comp_size = struct.unpack_from("<I", record, 18)[0]
+            file_size = struct.unpack_from("<I", record, 22)[0]
+        time_date = struct.unpack_from("<HH", record, 10)
+        create_sys = int(getattr(info, "create_system", 0)) & 0xFF
+        create_ver = int(getattr(info, "create_version", 20)) & 0xFF
+        extract_ver = int(getattr(info, "extract_version", 20)) & 0xFF
+        external_attr = int(getattr(info, "external_attr", 0)) & 0xFFFFFFFF
+        version_made = (create_sys << 8) | create_ver
+        # Central directory file header (46 bytes + name).
+        central.append(struct.pack(
+            "<IHHHHHHIIIHHHHHII",
+            0x02014B50,
+            version_made,
+            extract_ver,
+            flag,
+            method,
+            time_date[0],
+            time_date[1],
+            crc,
+            comp_size,
+            file_size,
+            name_len,
+            0,                   # extra length
+            0,                   # comment length
+            0,                   # disk number start
+            0,                   # internal attr
+            external_attr,
+            offset,
+        ) + name_bytes)
+        offset += len(record)
+
+    body = b"".join(parts)
+    central_blob = b"".join(central)
+    end = struct.pack(
+        "<IHHHHIIH",
+        0x06054B50,
+        0,
+        0,
+        len(records),
+        len(records),
+        len(central_blob),
+        len(body),
+        0,
+    )
+    with open(path, "wb") as handle:
+        handle.write(body)
+        handle.write(central_blob)
+        handle.write(end)
+
+
+def _build_local_zip_record(filename, data, template_info=None):
+    """Build one local-file record with Rhino-like ZipInfo metadata."""
+    name_bytes = filename.encode("utf-8")
+    if template_info is not None:
+        method = int(template_info.compress_type)
+        flag = int(template_info.flag_bits) & 0xFFF7  # no data descriptor
+        create_sys = int(getattr(template_info, "create_system", 0))
+        extract_ver = int(getattr(template_info, "extract_version", 20))
+        date_time = template_info.date_time
+    else:
+        method = zipfile.ZIP_DEFLATED
+        flag = 0x0006
+        create_sys = 0
+        extract_ver = 20
+        date_time = (1980, 1, 1, 0, 0, 0)
+
+    if method == zipfile.ZIP_STORED:
+        payload = data
+    else:
+        method = zipfile.ZIP_DEFLATED
+        compressor = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -15)
+        payload = compressor.compress(data) + compressor.flush()
+
+    crc = zlib.crc32(data) & 0xFFFFFFFF
+    try:
+        dt = list(date_time)
+        if dt[2] < 1:
+            dt[2] = 1
+        year, month, day, hour, minute, second = dt
+        dos_date = ((year - 1980) << 9) | (month << 5) | day
+        dos_time = (hour << 11) | (minute << 5) | (second // 2)
+    except Exception:
+        dos_date = 0
+        dos_time = 0
+
+    local = struct.pack(
+        "<IHHHHHIIIHH",
+        0x04034B50,
+        extract_ver,
+        flag,
+        method,
+        dos_time,
+        dos_date,
+        crc,
+        len(payload),
+        len(data),
+        len(name_bytes),
+        0,
+    ) + name_bytes + payload
+
+    info = zipfile.ZipInfo(filename=filename, date_time=date_time)
+    info.compress_type = method
+    info.flag_bits = flag
+    info.create_system = create_sys
+    info.create_version = extract_ver
+    info.extract_version = extract_ver
+    info.CRC = crc
+    info.compress_size = len(payload)
+    info.file_size = len(data)
+    info.external_attr = int(getattr(template_info, "external_attr", 0)) if template_info else 0
+    return local, info
+
+
 def rewrite_skp_zip(work_dir, skp_path):
     """Repack work_dir over skp_path, keeping Rhino's SketchUp container header.
 
@@ -1323,6 +1568,9 @@ def rewrite_skp_zip(work_dir, skp_path):
     offsets count from the first PK, not from byte 0 of the file. A plain
     zipfile rebuild that starts at PK makes SketchUp report
     \"This does not appear to be a SketchUp model!\".
+
+    Unchanged members (especially model.dat) are copied through as original
+    local-file records so view/camera binary chunks are not recompressed.
     """
     try:
         with open(skp_path, "rb") as handle:
@@ -1334,7 +1582,7 @@ def rewrite_skp_zip(work_dir, skp_path):
         raise RuntimeError(
             "Rhino SketchUp export for {} is missing the SketchUp Model "
             "header — refusing to rewrite (would produce a plain zip "
-            "SketchUp rejects). Force Update to 0.1.110+, restart Rhino, "
+            "SketchUp rejects). Force Update to 0.1.111+, restart Rhino, "
             "and re-export.".format(os.path.basename(skp_path)))
 
     members = _skp_work_members(work_dir)
@@ -1343,16 +1591,72 @@ def rewrite_skp_zip(work_dir, skp_path):
             "No files to pack into SketchUp archive {}".format(
                 os.path.basename(skp_path)))
     ordered = _skp_member_order(skp_path, members)
+    zip_start = original.find(b"PK\x03\x04")
+    if zip_start < 0:
+        raise RuntimeError(
+            "SketchUp archive {} has a header but no ZIP body.".format(
+                os.path.basename(skp_path)))
+
+    orig_infos = {}
+    orig_bytes = {}
+    header_offsets = []
+    try:
+        with zipfile.ZipFile(skp_path, "r") as zin:
+            for info in zin.infolist():
+                if info.is_dir():
+                    continue
+                orig_infos[info.filename] = info
+                header_offsets.append((info.header_offset, info.filename))
+                try:
+                    orig_bytes[info.filename] = zin.read(info.filename)
+                except Exception:
+                    pass
+    except Exception:
+        orig_infos = {}
+        orig_bytes = {}
+        header_offsets = []
+    header_offsets.sort()
+    next_offsets = {}
+    for index, (hoff, name) in enumerate(header_offsets):
+        if index + 1 < len(header_offsets):
+            next_offsets[name] = header_offsets[index + 1][0]
+        else:
+            next_offsets[name] = None
+            try:
+                search_from = int(hoff) + 30
+                cd = original.find(b"PK\x01\x02", search_from)
+                if cd > search_from:
+                    next_offsets[name] = cd
+            except Exception:
+                pass
+
+    records = []
+    for rel in ordered:
+        try:
+            data = open(members[rel], "rb").read()
+        except Exception:
+            continue
+        info = orig_infos.get(rel)
+        if info is not None and orig_bytes.get(rel) == data:
+            record = _zip_local_record_slice(
+                original, info, next_offsets.get(rel))
+            if record is not None:
+                records.append((rel, record, info))
+                continue
+        record, built = _build_local_zip_record(rel, data, template_info=info)
+        records.append((rel, record, built))
+
+    if not records:
+        raise RuntimeError(
+            "No files to pack into SketchUp archive {}".format(
+                os.path.basename(skp_path)))
 
     fd_zip, tmp_zip = tempfile.mkstemp(prefix="np-skp-body-", suffix=".zip")
     os.close(fd_zip)
     fd_skp, tmp_skp = tempfile.mkstemp(prefix="np-skp-", suffix=".skp")
     os.close(fd_skp)
     try:
-        # Build the ZIP with offsets from 0, then prepend the Rhino header.
-        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for rel in ordered:
-                zout.write(members[rel], rel)
+        _write_zip_from_records(tmp_zip, records)
         with open(tmp_skp, "wb") as out_f:
             out_f.write(prefix)
             with open(tmp_zip, "rb") as body_f:
@@ -1533,7 +1837,7 @@ def validate_skp_staged(staged_path, out_path):
         raise RuntimeError(
             "Staged SketchUp file for {} is missing the SketchUp Model "
             "header (plain zip rewrite) — refusing to overwrite. "
-            "Force Update to 0.1.110+, restart Rhino, and re-export.".format(
+            "Force Update to 0.1.111+, restart Rhino, and re-export.".format(
                 os.path.basename(out_path)))
     if not zipfile.is_zipfile(staged_path):
         raise RuntimeError(
@@ -1543,7 +1847,13 @@ def validate_skp_staged(staged_path, out_path):
         raise RuntimeError(
             "SketchUp file for {} still references external/temp texture "
             "paths (np-skp-tex /var/folders) — refusing to overwrite. "
-            "Force Update to 0.1.110+, restart Rhino, and re-export.".format(
+            "Force Update to 0.1.111+, restart Rhino, and re-export.".format(
+                os.path.basename(out_path)))
+    if skp_has_unset_camera_markers(staged_path):
+        raise RuntimeError(
+            "SketchUp file for {} still has Rhino unset camera values in "
+            "model.dat (invalid CViewPage) — refusing to overwrite. "
+            "Force Update to 0.1.111+, restart Rhino, and re-export.".format(
                 os.path.basename(out_path)))
 
 
@@ -1570,7 +1880,17 @@ def write_skp(path):
 
     def do_write_and_embed(tex_dir):
         def export_then_embed():
-            with_clean_temp_names(do_write)
+            def export_without_bad_views():
+                with_named_views_suspended(
+                    lambda: with_clean_temp_names(do_write))
+
+            export_without_bad_views()
+            if skp_has_unset_camera_markers(path):
+                raise RuntimeError(
+                    "Rhino SketchUp export for {} still contains unset "
+                    "NamedView cameras (CViewPage validity failure). "
+                    "Force Update to 0.1.111+, restart Rhino, and re-export.".format(
+                        os.path.basename(path)))
             embedded = embed_textures_into_skp(path, stage_dir=tex_dir)
             print(
                 "SketchUp materials: embedded texture(s) into {} material folder(s) "
@@ -1578,12 +1898,17 @@ def write_skp(path):
             if not skp_has_sketchup_header(path):
                 raise RuntimeError(
                     "After embed, {} lost its SketchUp Model header — "
-                    "not promoting. Force Update to 0.1.110+ and restart Rhino.".format(
+                    "not promoting. Force Update to 0.1.111+ and restart Rhino.".format(
                         os.path.basename(path)))
             if skp_lists_external_textures(path):
                 raise RuntimeError(
                     "After embed, {} still has external/temp texture paths — "
-                    "not promoting. Force Update to 0.1.110+ and restart Rhino.".format(
+                    "not promoting. Force Update to 0.1.111+ and restart Rhino.".format(
+                        os.path.basename(path)))
+            if skp_has_unset_camera_markers(path):
+                raise RuntimeError(
+                    "After embed, {} still has unset camera markers — "
+                    "not promoting. Force Update to 0.1.111+ and restart Rhino.".format(
                         os.path.basename(path)))
 
         with_wood_layers_consolidated(export_then_embed)

@@ -271,11 +271,12 @@ def choose_jobs(jobs, format_name):
     return None
 
 
-def run_export(format_name, export_instance, geometry_description, before_batch):
+def run_export(format_name, export_instance, geometry_description, before_batch, extension=None):
+    ext = (extension or format_name).lower().lstrip(".")
     rs.UnselectAllObjects()
 
     objs = rs.GetObjects(
-        "Select block instances to export as {0} (.{1})".format(format_name, format_name.lower()),
+        "Select block instances to export as {0} (.{1})".format(format_name, ext),
         rs.filter.instance,
         preselect=False,
     )
@@ -319,7 +320,7 @@ def run_export(format_name, export_instance, geometry_description, before_batch)
     previous_redraw = rs.EnableRedraw(False)
     try:
         for index, (inst_id, safe_name) in enumerate(jobs, 1):
-            out_path = os.path.join(folder, safe_name + "." + format_name.lower())
+            out_path = os.path.join(folder, safe_name + "." + ext)
             try:
                 check_cancelled()
                 print("Export {}/{}: {} (Esc to stop)".format(index, len(jobs), safe_name))
@@ -366,10 +367,10 @@ def run_export(format_name, export_instance, geometry_description, before_batch)
     rs.MessageBox(msg)
 
 
-def run(format_name, export_instance, geometry_description, before_batch=None):
+def run(format_name, export_instance, geometry_description, before_batch=None, extension=None):
     initial_sel = list(rs.SelectedObjects() or [])
     try:
-        run_export(format_name, export_instance, geometry_description, before_batch)
+        run_export(format_name, export_instance, geometry_description, before_batch, extension)
     except ExportCancelled:
         print("Export cancelled. No further files will be written.")
     except Exception as ex:

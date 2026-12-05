@@ -1,168 +1,56 @@
 """
 Export selected block instances to SketchUp (.skp) files.
 
-For each instance: file name = block definition name (sanitized). A temporary copy
-is moved so the block insertion point sits at world origin in the export, then
-deleted. Duplicate block names in one run overwrite the same output file.
+One file per distinct product block. Nested Rhino blocks stay nested (as
+SketchUp components); geometry is not exploded. Construction markers such as
+hole_insert are skipped as standalone exports, but nested content inside a
+product is left intact. The origin of each file is the product's SKU
+insertion marker when it has one, else the block insertion point. Existing
+output files are replaced only after a new export succeeds.
 """
 
 import os
-import rhinoscriptsyntax as rs
+import sys
+
+import Rhino
+import scriptcontext as sc
+
+SHARED_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "shared"))
+if SHARED_DIR not in sys.path:
+    sys.path.insert(0, SHARED_DIR)
+
+import np_product_export as product
 
 
-def clean_block_name(name):
-    """Same rules as create_or_redefine_block.py for filesystem-safe names."""
-    if not name:
-        return None
-
-    name = name.strip()
-    if not name:
-        return None
-
-    bad_chars = ["\\", "/", ":", ";", "*", "?", '"', "<", ">", "|", "=", ",", "[", "]", "(", ")"]
-    for ch in bad_chars:
-        name = name.replace(ch, "_")
-
-    return name.strip()
+TEMP_SUFFIX = "__npskp__"
 
 
-def path_for_rhino_command(full_path):
-    """Use forward slashes in the command string (Rhino accepts them on Windows)."""
-    return full_path.replace("\\", "/")
+def include_object(obj):
+    """Keep the whole product, including nested blocks and helpers inside it."""
+    return True
 
 
-def safe_remove(path):
-    if path and os.path.isfile(path):
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+def write_skp(path):
+    options = Rhino.FileIO.FileSkpWriteOptions()
+    options.ExportPlanarRegionsAsPolygons = True
+    version_enum = getattr(Rhino.FileIO.FileSkpWriteOptions, "SketchUpVersion", None)
+    if version_enum is not None:
+        for name in ("SketchUp2021", "V2021", "Sketchup2021", "SU2021"):
+            if hasattr(version_enum, name):
+                options.Version = getattr(version_enum, name)
+                break
+    if not sc.doc.ExportSelected(path, options.ToDictionary()):
+        raise RuntimeError("Rhino could not write the SketchUp file")
+    if not os.path.isfile(path) or os.path.getsize(path) < 64:
+        raise RuntimeError("SketchUp export did not produce a usable file")
 
 
-def export_selected_instance_to_skp(inst_id, out_path):
-    """
-    Copy block instance, move copy so insertion point is at origin, export, delete copy.
-    Returns True on success.
-    """
-    insert_pt = rs.BlockInstanceInsertPoint(inst_id)
-    if not insert_pt:
-        return False
-
-    try:
-        ox, oy, oz = float(insert_pt.X), float(insert_pt.Y), float(insert_pt.Z)
-    except AttributeError:
-        try:
-            ox, oy, oz = float(insert_pt[0]), float(insert_pt[1]), float(insert_pt[2])
-        except (TypeError, ValueError, IndexError):
-            return False
-
-    copy_id = rs.CopyObject(inst_id)
-    if not copy_id:
-        return False
-
-    try:
-        if not rs.MoveObject(copy_id, (-ox, -oy, -oz)):
-            return False
-
-        rs.UnselectAllObjects()
-        rs.SelectObject(copy_id)
-
-        safe_remove(out_path)
-        cmd_path = path_for_rhino_command(os.path.normpath(out_path))
-        # Hyphen prefix suppresses dialogs where possible.
-        ok = rs.Command('_-Export "{}" _Enter'.format(cmd_path), echo=False)
-        return bool(ok)
-    finally:
-        if rs.IsObject(copy_id):
-            rs.DeleteObject(copy_id)
+def export_instance(inst_id, out_path):
+    return product.export_product(inst_id, out_path, include_object, TEMP_SUFFIX, write_skp)
 
 
 def main():
-    initial_sel = rs.SelectedObjects() or []
-
-    rs.UnselectAllObjects()
-
-    objs = rs.GetObjects(
-        "Select block instances to export as SketchUp (.skp)",
-        rs.filter.instance,
-        preselect=False,
-    )
-    if not objs:
-        if initial_sel:
-            rs.SelectObjects(initial_sel)
-        return
-
-    folder = rs.BrowseForFolder(
-        message="Choose folder for SketchUp exports",
-        title="Export blocks to SketchUp",
-    )
-    if not folder:
-        if initial_sel:
-            rs.SelectObjects(initial_sel)
-        return
-
-    folder = os.path.normpath(folder)
-    if not os.path.isdir(folder):
-        rs.MessageBox("Output folder is not valid:\n{}".format(folder))
-        if initial_sel:
-            rs.SelectObjects(initial_sel)
-        return
-
-    exported = 0
-    skipped = 0
-    skip_reasons = []
-
-    rs.EnableRedraw(False)
-    try:
-        for inst_id in objs:
-            if not rs.IsObject(inst_id) or not rs.IsBlockInstance(inst_id):
-                skipped += 1
-                if len(skip_reasons) < 8:
-                    skip_reasons.append("Not a block instance: {}".format(inst_id))
-                continue
-
-            block_name = None
-            try:
-                block_name = rs.BlockInstanceName(inst_id)
-            except Exception:
-                block_name = None
-
-            if not block_name:
-                skipped += 1
-                if len(skip_reasons) < 8:
-                    skip_reasons.append("No block name for object {}".format(inst_id))
-                continue
-
-            safe_name = clean_block_name(block_name)
-            if not safe_name:
-                skipped += 1
-                if len(skip_reasons) < 8:
-                    skip_reasons.append("Invalid file name for block: {}".format(block_name))
-                continue
-
-            out_path = os.path.join(folder, safe_name + ".skp")
-
-            try:
-                if export_selected_instance_to_skp(inst_id, out_path):
-                    exported += 1
-                else:
-                    skipped += 1
-                    if len(skip_reasons) < 8:
-                        skip_reasons.append("Export failed: {}".format(safe_name))
-            except Exception as ex:
-                skipped += 1
-                if len(skip_reasons) < 8:
-                    skip_reasons.append("{}: {}".format(safe_name, ex))
-    finally:
-        rs.EnableRedraw(True)
-        rs.UnselectAllObjects()
-        if initial_sel:
-            rs.SelectObjects(initial_sel)
-
-    msg = "Exported: {}\nSkipped: {}\nFolder:\n{}".format(exported, skipped, folder)
-    if skip_reasons:
-        msg += "\n\nFirst issues:\n" + "\n".join(skip_reasons)
-    rs.MessageBox(msg)
+    product.run("SketchUp", export_instance, "geometry", extension="skp")
 
 
 if __name__ == "__main__":

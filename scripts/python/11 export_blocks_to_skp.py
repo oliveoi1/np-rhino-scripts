@@ -12,13 +12,14 @@ Materials: Prefer MaterialFromLayer. Temporary export copies normalize
 MaterialFromObject back to ByLayer when the object wood map matches the layer.
 Layers that share one packaged wood map are temporarily retargeted to a single
 material table entry so Rhino does not emit hundreds of maple materials/*.
-Maps are localized once under system temp for OpenImageIO; Rhino's writer may
-still write those absolute temp paths into material.xml (hasTexture=1) without
-packing the JPEG. After Export we rewrite every textured material.xml to a
-relative ./filename and copy the image into that materials/* folder. Temp
-stage dirs are deleted only after embeds are durable — SketchUp must never
-need /var/folders/.../np-skp-tex-*. Keep the .skp ~0.4–2 MB (no per-face JPEG
-copies, no cross-folder ../ texture links SketchUp cannot resolve).
+0.1.108 still pointed materials at /var/folders/.../np-skp-tex-* during Export
+so Rhino wrote those abs paths into material.xml; post-export rewrite was
+supposed to scrub them but SketchUp still asked for the temp files in practice.
+0.1.109 never feeds file textures to Rhino Export: bake diffuse colour, clear
+every Bitmap/PBR Filename, Export solids, then inject packaged maps as
+path="./file" next to material.xml. Final .skp is refused if any np-skp-tex /
+/var/folders / ../ texture path remains. Keep ~0.4–2 MB (no per-face JPEG
+copies, no cross-folder ../ links SketchUp cannot resolve).
 
 The origin of each file is the product's SKU insertion marker when it has one,
 else the block insertion point. If a file with that name already exists, it is
@@ -759,6 +760,7 @@ def restore_material(mat, snapshot):
 
 
 def clear_all_file_textures(mat):
+    """Strip classic + RenderMaterial file maps so Export cannot write abs paths."""
     cleared = 0
     for texture_type in texture_types():
         filename = classic_texture_filename(mat, texture_type)
@@ -766,16 +768,29 @@ def clear_all_file_textures(mat):
             continue
         if set_material_file_texture(mat, texture_type, ""):
             cleared += 1
+    try:
+        rm = mat.RenderMaterial
+    except Exception:
+        rm = None
+    if rm is not None:
+        for child in iter_render_texture_children(rm):
+            if not render_texture_filename(child):
+                continue
+            if set_render_texture_filename(child, ""):
+                cleared += 1
     return cleared
 
 
 def with_textures_prepared(export_path, callback):
-    """Stage local ASCII-named texture copies and retarget materials for Export.
+    """Bake diffuse colours and stage texture bytes — but Export with NO file maps.
 
-    Drive / spaces FileNames often resolve on disk but fail inside OpenImageIO.
-    We copy each unique source image once under system temp, retarget classic +
-    RenderMaterial Filename (MaterialFromLayer keeps using the same table entry),
-    then restore the original links after the write.
+    Drive / spaces FileNames break OpenImageIO. Staging under np-skp-tex-* and
+    pointing Rhino at those abs paths (0.1.108) made Export write the same abs
+    paths into material.xml; SketchUp then asked for missing temp files even
+    after a post-export rewrite. So we only use the stage dir as a byte source
+    for post-export embed: bake DiffuseColor from the map, clear every classic
+    + RenderMaterial Filename, Export solids, then pack path=\"./file\" into the
+    .skp. Original material links are restored after the write.
 
     callback(tex_dir) receives the stage directory so post-export embed can copy
     those bytes into the .skp before this finally block deletes the stage.
@@ -790,6 +805,7 @@ def with_textures_prepared(export_path, callback):
     shared_cache = {}
     try:
         # Always system temp — never beside the user's export / iCloud folder.
+        # Kept only as embed source bytes; materials must NOT point here during Export.
         tex_dir = tempfile.mkdtemp(prefix="np-skp-tex-")
 
         for index in range(sc.doc.Materials.Count):
@@ -800,52 +816,46 @@ def with_textures_prepared(export_path, callback):
             backups.append((index, snap))
 
             base_path = extract_basecolor_file(mat, tex_dir, index, cache=shared_cache)
-            base_types = set()
-            for type_name in ("Bitmap", "PBR_BaseColor"):
-                texture_type = getattr(Rhino.DocObjects.TextureType, type_name, None)
-                if texture_type is not None:
-                    base_types.add(texture_type)
-
-            if base_path:
-                # Keep original diffuse unless texture prep fails — cyan NP-Maple
-                # diffuse is what SketchUp shows when the map does not embed.
-                if apply_basecolor_to_sketchup_slots(mat, base_path):
-                    prepared += 1
-                    localized += 1
-            else:
-                try:
-                    mat.DiffuseColor = material_solid_colour(mat)
-                except Exception:
-                    pass
-                # No extractable map — clear dangling classic links and keep solid.
-                cleared += clear_all_file_textures(mat)
-                baked_solid += 1
-
-            # Secondary slots: stage local ASCII copies; never leave Drive paths.
             packaged = guess_packaged_texture(getattr(mat, "Name", None))
+
+            # Stage secondary slots into tex_dir for embed — do not assign to mat.
             for texture_type in types:
-                if base_path and texture_type in base_types:
-                    continue
                 filename = classic_texture_filename(mat, texture_type)
                 if not filename:
                     continue
                 staged = stage_safe_texture(
                     filename, tex_dir, index, "t{}".format(int(texture_type)),
                     preferred_fallback=packaged, cache=shared_cache)
-                if staged and set_material_file_texture(mat, texture_type, staged):
-                    prepared += 1
+                if staged:
                     localized += 1
-                    continue
-                # Do not re-point at the original risky path — that is what breaks Export.
-                if set_material_file_texture(mat, texture_type, ""):
-                    cleared += 1
 
+            if base_path:
+                try:
+                    mat.DiffuseColor = Color.FromArgb(
+                        *image_average_rgb(base_path))
+                except Exception:
+                    try:
+                        mat.DiffuseColor = material_solid_colour(mat)
+                    except Exception:
+                        pass
+                prepared += 1
+            else:
+                try:
+                    mat.DiffuseColor = material_solid_colour(mat)
+                except Exception:
+                    pass
+                baked_solid += 1
+
+            # Critical: Rhino Export must see empty FileNames so material.xml
+            # never gets /var/folders/.../np-skp-tex-*/np_tex*.
+            cleared += clear_all_file_textures(mat)
             sc.doc.Materials.Modify(mat, index, True)
 
         print(
-            "SketchUp materials: {} texture(s) prepared, {} localized to ASCII "
-            "paths ({} unique file(s)), {} cleared, {} solid-only "
-            "(restored after write).".format(
+            "SketchUp materials: {} colour-baked, {} staged for embed "
+            "({} unique file(s)), {} file-slot(s) cleared before Export, "
+            "{} solid-only (file maps restored after write; textures injected "
+            "as relative ./ paths into the .skp).".format(
                 prepared, localized, len(shared_cache), cleared, baked_solid))
         return callback(tex_dir)
     finally:
@@ -1373,9 +1383,30 @@ def embed_textures_into_skp(skp_path, stage_dir=None):
         product.remove_tree(work)
 
 
+def skp_byte_has_temp_texture_marker(skp_path):
+    """True if the raw .skp still contains abs temp / stage path markers."""
+    if not skp_path or not os.path.isfile(skp_path):
+        return False
+    try:
+        data = open(skp_path, "rb").read()
+    except Exception:
+        return False
+    lower = data.lower()
+    # Only stage-dir / OS temp markers — not generic "texture" / "np_tex" noise.
+    return (
+        b"np-skp-tex" in lower
+        or b"/var/folders/" in lower
+        or b"/private/var/folders" in lower
+    )
+
+
 def skp_lists_external_textures(skp_path):
-    """True if any material.xml still points outside the archive."""
-    if not skp_path or not zipfile.is_zipfile(skp_path):
+    """True if material.xml or raw bytes still point outside the archive."""
+    if not skp_path or not os.path.isfile(skp_path):
+        return False
+    if skp_byte_has_temp_texture_marker(skp_path):
+        return True
+    if not zipfile.is_zipfile(skp_path):
         return False
     try:
         with zipfile.ZipFile(skp_path, "r") as zin:
@@ -1407,13 +1438,14 @@ def validate_skp_staged(staged_path, out_path):
                 os.path.basename(out_path)))
     if skp_lists_external_textures(staged_path):
         raise RuntimeError(
-            "Staged SketchUp file for {} still references external/temp texture "
-            "paths (np-skp-tex) — refusing to overwrite. Re-run after Force Update.".format(
+            "SketchUp file for {} still references external/temp texture "
+            "paths (np-skp-tex /var/folders) — refusing to overwrite. "
+            "Force Update to 0.1.109+, restart Rhino, and re-export.".format(
                 os.path.basename(out_path)))
 
 
 def write_skp(path):
-    """Export via Rhino Export, then inject wood textures into the .skp zip."""
+    """Export solids via Rhino, then inject wood textures as relative ./ paths."""
 
     def do_write():
         cmd_path = path_for_rhino_command(os.path.normpath(path))
@@ -1440,6 +1472,11 @@ def write_skp(path):
             print(
                 "SketchUp materials: embedded texture(s) into {} material folder(s) "
                 "inside the .skp (relative ./ paths only).".format(embedded))
+            if skp_lists_external_textures(path):
+                raise RuntimeError(
+                    "After embed, {} still has external/temp texture paths — "
+                    "not promoting. Force Update to 0.1.109+ and restart Rhino.".format(
+                        os.path.basename(path)))
 
         with_wood_layers_consolidated(export_then_embed)
 

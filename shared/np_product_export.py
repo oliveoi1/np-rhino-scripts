@@ -314,6 +314,12 @@ def export_product(inst_id, out_path, include_object, suffix, write_selected,
         else:
             validate_staged_file(staged_path, out_path)
         replace_export(staged_path, out_path)
+        # Re-check the final path after replace — catches Drive sync / partial
+        # moves that leave a bad file where the user actually opens it.
+        if validate_staged:
+            validate_staged(out_path, out_path)
+        else:
+            validate_staged_file(out_path, out_path)
         return origin_kind
     finally:
         try:

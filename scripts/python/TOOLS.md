@@ -582,6 +582,13 @@ filtered out. Rhino writes the preview with Y up, materials and texture
 coordinates. A valid mesh and embedded assets are checked before an existing
 GLB is replaced.
 
+**Materials:** Before write, wood maps (NP-Maple, etc.) are staged to local
+ASCII temp paths so Drive / spaces paths do not break the glTF writer, and
+Filename slots are **kept** so Rhino embeds `baseColorTexture`. Cyan
+`(0,255,255)` diffuse is replaced with a maple sample when the map is missing.
+SketchUp's clear-Filename-before-Export behaviour is SketchUp-only and does
+not run for GLB. Watch the command line for `GLB materials: …`.
+
 ---
 
 ### 12 - Zero SKU Insertion Z

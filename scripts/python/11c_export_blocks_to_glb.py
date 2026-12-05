@@ -1,4 +1,10 @@
-"""Export selected Rhino product blocks as individual binary glTF web previews."""
+"""Export selected Rhino product blocks as individual binary glTF web previews.
+
+0.1.113: Stage local maple / wood maps (ASCII temp paths, no Drive spaces) and
+KEEP Filename slots so Rhino embeds baseColorTexture. SketchUp's 0.1.109 clear
+of file textures stays SKP-only -- GLB must not clear maps. Also replace cyan
+(0,255,255) NP-Maple diffuse with a wood sample when the map is missing.
+"""
 
 import json
 import os
@@ -18,12 +24,15 @@ if SHARED_DIR not in sys.path:
     sys.path.insert(0, SHARED_DIR)
 
 import np_product_export as product
+import np_material_textures as mattex
 
 try:
     if importlib and hasattr(importlib, "reload"):
         product = importlib.reload(product)
+        mattex = importlib.reload(mattex)
     else:
         product = reload(product)  # noqa: F821 - IronPython 2.7
+        mattex = reload(mattex)  # noqa: F821
 except Exception:
     pass
 
@@ -62,9 +71,10 @@ def validate_glb(path):
         uri = asset.get("uri")
         if uri and not uri.startswith("data:"):
             raise ValueError("The preview references an external asset: {}".format(uri))
+    mattex.validate_glb_materials(scene)
 
 
-def write_glb(path):
+def write_glb_raw(path):
     options = Rhino.FileIO.FileGltfWriteOptions()
     options.MapZToY = True
     options.ExportMaterials = True
@@ -77,6 +87,11 @@ def write_glb(path):
     if not sc.doc.ExportSelected(path, options.ToDictionary()):
         raise RuntimeError("Rhino could not write the GLB")
     validate_glb(path)
+
+
+def write_glb(path):
+    # Keep textures for embed (opposite of SketchUp's clear-before-Export).
+    mattex.with_textures_for_glb(lambda: write_glb_raw(path))
 
 
 def export_instance(inst_id, out_path):

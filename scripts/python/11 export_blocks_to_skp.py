@@ -776,7 +776,12 @@ def restore_material(mat, snapshot):
 
 
 def clear_all_file_textures(mat):
-    """Strip classic + RenderMaterial file maps so Export cannot write abs paths."""
+    """Strip classic + RenderMaterial file maps so Export cannot write abs paths.
+
+    SketchUp-only. GLB export (11c) must NOT call this -- Rhino's glTF writer
+    needs Filename slots to embed baseColorTexture. See shared/np_material_textures.py
+    with_textures_for_glb, which stages local maps and keeps filenames.
+    """
     cleared = 0
     for texture_type in texture_types():
         filename = classic_texture_filename(mat, texture_type)

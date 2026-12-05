@@ -1,5 +1,5 @@
 {
-  "version": "0.1.112",
+  "version": "0.1.113",
   "branch": "main",
   "updated": "2026-12-05",
   "appFolders": [
@@ -16,6 +16,7 @@
     "shared/np_deploy.py",
     "shared/group_cut_utils.py",
     "shared/np_product_export.py",
+    "shared/np_material_textures.py",
     "scripts/python/np_menu.py",
     "scripts/python/np_menu_startup.py"
   ]

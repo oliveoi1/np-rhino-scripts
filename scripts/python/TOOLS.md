@@ -523,7 +523,7 @@ Run tools from the **NP** launcher (`np_launcher.py`) or the **NPP** tool panel 
 
 **Overwrite:** An existing `.skp` with the same name is overwritten after the new export succeeds.
 
-**Materials:** Uses Rhino's Export command. Texture paths are resolved to absolute files for the write; existing JPEG/PNG maps (e.g. NP-Maple wood grain) stay linked so they embed in the `.skp`. Missing paths and unsafe formats (TIFF/HDR/EXR) are cleared only for the write — those can crash OpenImageIO. PBR base-colour maps are copied onto the classic bitmap slot SketchUp reads. Diffuse colour from PBR/material remains as a fallback. Nested blocks stay nested. Original materials in the Rhino file are restored after.
+**Materials:** Uses Rhino's Export command. Physically Based finishes often keep wood maps only on the RenderMaterial side (classic `FileName` empty). The export extracts those maps (SimulatedMaterial / child Filename / `SaveAsImage`), stages JPEG/PNG beside the `.skp`, and points classic bitmap + `PBR_BaseColor` at them so grain embeds. Existing safe JPEG/PNG stay; unsafe formats are re-encoded when possible. Watch the command line for `SketchUp materials: X texture(s) prepared… Y extracted from PBR…` — extracted should be > 0 for NP-Maple. Nested blocks stay nested. Original materials are restored after.
 
 ---
 

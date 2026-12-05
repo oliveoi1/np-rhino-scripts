@@ -8,15 +8,15 @@ insertion markers are left out of the file so they do not show in SketchUp.
 Setup layers are not turned off for the write (that made SketchUp drop most
 nested product geometry).
 
-Materials: Most NP maple faces stay MaterialFromLayer. Maps are localized once
-per unique source image to a shared ASCII path under system temp (packaged
-materials/ preferred) so the material table — and each layer that uses it —
-points at one file. Do not bake ByLayer onto MaterialFromObject per nested
-object: that made Rhino emit one materials/* folder per face and balloon the
-.skp to tens of MB. Rhino 8's SKP writer still often leaves hasTexture="0";
-after Export we inject packaged maple / plywood-edge images into matching
-materials/* folders and rewrite material.xml — that is what puts grain in the
-file when Export alone does not.
+Materials: Prefer MaterialFromLayer. Temporary export copies normalize
+MaterialFromObject back to ByLayer when the object material is the same
+packaged wood map as the layer (never bake ByLayer onto FromObject — that
+made Rhino emit one materials/* folder per face and 60–90 MB SKPs). Maps are
+localized once per unique source image under system temp. Rhino's SKP writer
+still often leaves hasTexture="0" and may emit one materials/* folder per
+layer that shares maple; after Export we inject packaged maple / plywood-edge
+images once into the first matching folder and point every other material.xml
+at that single file so the .skp stays ~0.4–2 MB with grain.
 
 The origin of each file is the product's SKU insertion marker when it has one,
 else the block insertion point. If a file with that name already exists, it is
@@ -942,7 +942,8 @@ def avg_color_u32(rgb):
     return 0xFF000000 | (int(r) << 16) | (int(g) << 8) | int(b)
 
 
-def sketchup_textured_material_xml(name, filename, rgb, avg):
+def sketchup_textured_material_xml(name, filename, rgb, avg, image_path=None):
+    path = image_path or ("./" + filename)
     return (
         '<?xml version="1.0" encoding="UTF-8" standalone="no" ?>\n'
         '<materialDocument xmlns="http://sketchup.google.com/schemas/sketchup/1.0/material" '
@@ -951,12 +952,14 @@ def sketchup_textured_material_xml(name, filename, rgb, avg):
         'colorBlue="{b}" colorizeType="0" trans="1" useTrans="0" hasTexture="1">\n'
         '    <mat:texture textureFilename="{filename}" xScale="48" yScale="48" avgColor="{avg}">\n'
         '      <mat:images>\n'
-        '        <mat:image id="1" path="./{filename}" file_name="{filename}" />\n'
+        '        <mat:image id="1" path="{path}" file_name="{filename}" />\n'
         '      </mat:images>\n'
         '    </mat:texture>\n'
         '  </mat:material>\n'
         '</materialDocument>\n'
-    ).format(name=name, filename=filename, r=rgb[0], g=rgb[1], b=rgb[2], avg=avg)
+    ).format(
+        name=name, filename=filename, path=path,
+        r=rgb[0], g=rgb[1], b=rgb[2], avg=avg)
 
 
 def packaged_texture_for_sketchup_material(folder_name):
@@ -980,9 +983,101 @@ def packaged_texture_for_sketchup_material(folder_name):
 
 
 # Healthy NP product SKPs are ~0.4–2 MB after one maple embed. 0.1.104 MaterialFromObject
-# bake produced 60–90 MB files by duplicating the JPEG into hundreds of materials/*.
+# bake copied the JPEG into hundreds of materials/* folders (60–90 MB). When Rhino
+# emits many maple folders (one per layer sharing the map), we store the JPEG once
+# in the first folder and point sibling material.xml files at it.
 MAX_REASONABLE_SKP_BYTES = 12 * 1024 * 1024
-MAX_EMBEDS_PER_SOURCE = 12
+MAX_INLINE_EMBEDS_PER_SOURCE = 12
+
+
+def layer_material_index(layer_index):
+    """Classic material table index assigned to a layer, or -1."""
+    if layer_index is None or layer_index < 0:
+        return -1
+    layer = sc.doc.Layers.FindIndex(layer_index)
+    if layer is None:
+        return -1
+    for attr in ("RenderMaterialIndex", "MaterialIndex"):
+        try:
+            value = int(getattr(layer, attr))
+        except Exception:
+            continue
+        if value >= 0:
+            return value
+    return -1
+
+
+def material_wood_key(mat_index):
+    """Stable key for a material's packaged / bitmap wood map, or None."""
+    if mat_index is None or mat_index < 0:
+        return None
+    try:
+        mat = sc.doc.Materials[mat_index]
+    except Exception:
+        return None
+    if mat is None:
+        return None
+    packaged = guess_packaged_texture(getattr(mat, "Name", None))
+    if packaged:
+        return texture_cache_key(packaged)
+    for type_name in ("Bitmap", "PBR_BaseColor"):
+        texture_type = getattr(Rhino.DocObjects.TextureType, type_name, None)
+        if texture_type is None:
+            continue
+        filename = classic_texture_filename(mat, texture_type)
+        if not filename:
+            continue
+        resolved = resolve_texture_path(filename)
+        if not resolved:
+            continue
+        base = os.path.basename(resolved).lower()
+        if "maple" in base:
+            maple = guess_packaged_texture("maple")
+            return texture_cache_key(maple or resolved)
+        if "edge" in base and "plywood" in base:
+            edge = guess_packaged_texture("plywood edge")
+            return texture_cache_key(edge or resolved)
+        return texture_cache_key(resolved)
+    return None
+
+
+def normalize_sketchup_attributes(obj):
+    """Prefer MaterialFromLayer when object material matches the layer wood map.
+
+    Temporary export copies only — the live document is not modified. Collapses
+    leftover MaterialFromObject maple copies onto ByLayer so Rhino's writer does
+    not invent a materials/* folder per face.
+    """
+    attrs = obj.Attributes.Duplicate()
+    sources = Rhino.DocObjects.ObjectMaterialSource
+    source = attrs.MaterialSource
+    if source == sources.MaterialFromLayer:
+        return attrs, False
+
+    layer_mat = layer_material_index(attrs.LayerIndex)
+    if source == sources.MaterialFromParent:
+        if layer_mat >= 0:
+            attrs.MaterialSource = sources.MaterialFromLayer
+            return attrs, True
+        return attrs, False
+
+    obj_mat = attrs.MaterialIndex if source == sources.MaterialFromObject else -1
+    if obj_mat < 0:
+        if layer_mat >= 0:
+            attrs.MaterialSource = sources.MaterialFromLayer
+            return attrs, True
+        return attrs, False
+
+    if obj_mat == layer_mat:
+        attrs.MaterialSource = sources.MaterialFromLayer
+        return attrs, True
+
+    obj_key = material_wood_key(obj_mat)
+    layer_key = material_wood_key(layer_mat) if layer_mat >= 0 else None
+    if obj_key and obj_key == layer_key:
+        attrs.MaterialSource = sources.MaterialFromLayer
+        return attrs, True
+    return attrs, False
 
 
 def embed_textures_into_skp(skp_path):
@@ -991,8 +1086,10 @@ def embed_textures_into_skp(skp_path):
     Rhino's SketchUp writer emits hasTexture=\"0\" colour-only materials even when
     Material.FileName is a valid local JPEG. SketchUp-authored files store the
     image under materials/<Name>/ and set hasTexture=\"1\". We rewrite the zip
-    the same way after Export. Refuses to multiply one source image across an
-    absurd number of materials/* folders (that is the 0.1.104 bloat failure).
+    after Export. When many materials/* folders share one wood map (typical when
+    dozens of layers use NP-Maple), the JPEG is stored once in the first folder
+    and sibling material.xml files use a relative path to it — never copy the
+    image into every folder (that is the 0.1.104 bloat failure).
     """
     if not skp_path or not os.path.isfile(skp_path) or not zipfile.is_zipfile(skp_path):
         return 0
@@ -1007,8 +1104,7 @@ def embed_textures_into_skp(skp_path):
             return 0
 
         rgb_cache = {}
-        per_source = {}
-        planned = []
+        groups = {}
         for folder in os.listdir(materials_root):
             mat_dir = os.path.join(materials_root, folder)
             xml_path = os.path.join(mat_dir, "material.xml")
@@ -1018,41 +1114,61 @@ def embed_textures_into_skp(skp_path):
             if not source or not filename or not os.path.isfile(source):
                 continue
             key = texture_cache_key(source) or source
-            per_source[key] = per_source.get(key, 0) + 1
-            planned.append((folder, mat_dir, xml_path, source, filename, key))
+            groups.setdefault(key, []).append(
+                (folder, mat_dir, xml_path, source, filename, key))
 
-        for key, count in per_source.items():
-            if count > MAX_EMBEDS_PER_SOURCE:
-                raise RuntimeError(
-                    "SketchUp export listed {} material folders for the same wood map "
-                    "({}). Refusing to embed — that balloons the .skp. Keep "
-                    "MaterialFromLayer and re-export after updating.".format(
-                        count, os.path.basename(key)))
-
-        for _folder, mat_dir, xml_path, source, filename, _key in planned:
+        for key, items in groups.items():
+            source = items[0][3]
+            filename = items[0][4]
             if source not in rgb_cache:
                 rgb_cache[source] = image_average_rgb(source)
             rgb = rgb_cache[source]
-            try:
-                existing = open(xml_path, "r").read()
-            except Exception:
-                existing = ""
-            match = re.search(r'name="([^"]+)"', existing)
-            mat_name = match.group(1) if match else os.path.basename(mat_dir)
-            dest_image = os.path.join(mat_dir, filename)
-            try:
-                shutil.copy2(source, dest_image)
-            except Exception:
-                continue
-            if not os.path.isfile(dest_image) or os.path.getsize(dest_image) < 32:
-                continue
-            try:
-                open(xml_path, "w").write(
-                    sketchup_textured_material_xml(
-                        mat_name, filename, rgb, avg_color_u32(rgb)))
-            except Exception:
-                continue
-            embedded += 1
+            use_shared = len(items) > MAX_INLINE_EMBEDS_PER_SOURCE
+            canonical_image = None
+            if use_shared:
+                canonical_dir = items[0][1]
+                canonical_image = os.path.join(canonical_dir, filename)
+                try:
+                    shutil.copy2(source, canonical_image)
+                except Exception:
+                    continue
+                if not os.path.isfile(canonical_image) or os.path.getsize(canonical_image) < 32:
+                    continue
+                print(
+                    "SketchUp materials: {} folders share {}; embedding once in "
+                    "{} and linking the rest (keeps .skp small).".format(
+                        len(items), os.path.basename(key), items[0][0]))
+
+            for index, (_folder, mat_dir, xml_path, _source, filename, _key) in enumerate(items):
+                try:
+                    existing = open(xml_path, "r").read()
+                except Exception:
+                    existing = ""
+                match = re.search(r'name="([^"]+)"', existing)
+                mat_name = match.group(1) if match else os.path.basename(mat_dir)
+                if use_shared:
+                    if index == 0:
+                        image_path = "./" + filename
+                    else:
+                        image_path = os.path.relpath(
+                            canonical_image, mat_dir).replace("\\", "/")
+                else:
+                    dest_image = os.path.join(mat_dir, filename)
+                    try:
+                        shutil.copy2(source, dest_image)
+                    except Exception:
+                        continue
+                    if not os.path.isfile(dest_image) or os.path.getsize(dest_image) < 32:
+                        continue
+                    image_path = "./" + filename
+                try:
+                    open(xml_path, "w").write(
+                        sketchup_textured_material_xml(
+                            mat_name, filename, rgb, avg_color_u32(rgb),
+                            image_path=image_path))
+                except Exception:
+                    continue
+                embedded += 1
 
         if embedded <= 0:
             return 0
@@ -1127,7 +1243,8 @@ def write_skp(path):
 def export_instance(inst_id, out_path):
     return product.export_product(
         inst_id, out_path, include_object, TEMP_SUFFIX, write_skp,
-        validate_staged=validate_skp_staged)
+        validate_staged=validate_skp_staged,
+        rewrite_attributes=normalize_sketchup_attributes)
 
 
 def main():

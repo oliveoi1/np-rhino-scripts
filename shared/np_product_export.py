@@ -162,13 +162,14 @@ def temp_definition_name(name, suffix):
     return candidate
 
 
-def clean_definition(idef, cache, temp_indices, include_object, suffix):
+def clean_definition(idef, cache, temp_indices, include_object, suffix,
+                     rewrite_attributes=None):
     """Reuse an intact definition or build a filtered copy, keeping nested transforms.
 
-    Keeps each object's original MaterialFromLayer / MaterialFromObject source.
-    SketchUp wood maps come from localizing the shared material table (and
-    post-Export zip inject) — not from baking ByLayer onto every nested object,
-    which made Rhino emit one material folder per face and balloon .skp size.
+    rewrite_attributes: optional callable(obj) -> (ObjectAttributes, changed_bool).
+    SketchUp passes a normalizer that prefers MaterialFromLayer when the object
+    material is the same packaged wood map as the layer — never bake ByLayer onto
+    MaterialFromObject per face (that ballooned .skp size in 0.1.104).
     """
     if idef.Index in cache:
         return cache[idef.Index]
@@ -180,12 +181,20 @@ def clean_definition(idef, cache, temp_indices, include_object, suffix):
         if not include_object(obj):
             changed = True
             continue
+        if rewrite_attributes:
+            attrs, rewritten = rewrite_attributes(obj)
+            if rewritten:
+                changed = True
+        else:
+            attrs = obj.Attributes.Duplicate()
         if isinstance(obj, Rhino.DocObjects.InstanceObject):
             child = obj.InstanceDefinition
             if child is None:
                 changed = True
                 continue
-            child_index = clean_definition(child, cache, temp_indices, include_object, suffix)
+            child_index = clean_definition(
+                child, cache, temp_indices, include_object, suffix,
+                rewrite_attributes=rewrite_attributes)
             if child_index is None:
                 changed = True
                 continue
@@ -193,10 +202,10 @@ def clean_definition(idef, cache, temp_indices, include_object, suffix):
                 changed = True
             child_id = sc.doc.InstanceDefinitions[child_index].Id
             geometries.append(Rhino.Geometry.InstanceReferenceGeometry(child_id, obj.InstanceXform))
-            attributes.append(obj.Attributes.Duplicate())
+            attributes.append(attrs)
         else:
             geometries.append(obj.Geometry.Duplicate())
-            attributes.append(obj.Attributes.Duplicate())
+            attributes.append(attrs)
     if not geometries:
         result = None
     elif not changed:
@@ -246,7 +255,7 @@ def export_origin(instance):
 
 
 def export_product(inst_id, out_path, include_object, suffix, write_selected,
-                   validate_staged=None):
+                   validate_staged=None, rewrite_attributes=None):
     """Export only the cleaned instance, replacing the destination after validation.
 
     Staging always uses the system temp directory (never the user's export folder)
@@ -254,6 +263,9 @@ def export_product(inst_id, out_path, include_object, suffix, write_selected,
 
     validate_staged: optional callable(staged_path, out_path). When omitted,
     validate_staged_file() is used. SketchUp passes a stricter check (size + zip).
+
+    rewrite_attributes: optional callable(obj) -> (ObjectAttributes, changed_bool)
+    applied to temporary definition geometry (SketchUp normalizes to ByLayer).
     """
     instance = sc.doc.Objects.FindId(inst_id)
     if not isinstance(instance, Rhino.DocObjects.InstanceObject):
@@ -265,15 +277,21 @@ def export_product(inst_id, out_path, include_object, suffix, write_selected,
     copy_id = None
     temp_indices = []
     try:
-        clean_index = clean_definition(instance.InstanceDefinition, {}, temp_indices, include_object, suffix)
+        clean_index = clean_definition(
+            instance.InstanceDefinition, {}, temp_indices, include_object, suffix,
+            rewrite_attributes=rewrite_attributes)
         if clean_index is None:
             raise NothingToExport()
 
         origin_point, origin_kind = export_origin(instance)
         to_origin = Rhino.Geometry.Transform.Translation(
             Rhino.Geometry.Point3d.Origin - origin_point)
+        if rewrite_attributes:
+            copy_attrs, _rewritten = rewrite_attributes(instance)
+        else:
+            copy_attrs = instance.Attributes.Duplicate()
         copy_id = sc.doc.Objects.AddInstanceObject(
-            clean_index, to_origin * instance.InstanceXform, instance.Attributes.Duplicate())
+            clean_index, to_origin * instance.InstanceXform, copy_attrs)
         if not copy_id or not rs.IsObject(copy_id):
             return False
 

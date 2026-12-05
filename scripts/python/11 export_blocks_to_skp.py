@@ -8,11 +8,12 @@ insertion markers are left out of the file so they do not show in SketchUp.
 Setup layers are not turned off for the write (that made SketchUp drop most
 nested product geometry).
 
-Materials keep their Rhino colours. Texture images are re-encoded to temporary
-PNG files for the write: Rhino 8's SketchUp exporter can hard-crash inside
-OpenImageIO on some linked formats even when the file exists. Missing or
-unconvertible textures are cleared only for the write. Original material paths
-are restored afterwards.
+Materials keep their Rhino colours. Texture images are converted to temporary
+PNG/JPEG files for the write (System.Drawing, then macOS sips) so Rhino 8's
+SketchUp exporter does not hard-crash inside OpenImageIO. Physically Based
+base-colour maps are copied into the classic bitmap slot SketchUp reads.
+Missing or unconvertible textures are cleared only for the write; original
+material paths are restored afterwards.
 
 The origin of each file is the product's SKU insertion marker when it has one,
 else the block insertion point. If a file with that name already exists, it is
@@ -127,47 +128,100 @@ def resolve_texture_path(filename):
     return None
 
 
-def encode_texture_png(source_path, temp_dir, mat_index, texture_type):
-    """Re-encode a texture to PNG so the SketchUp writer does not hit OpenImageIO
-    formats that abort Rhino. Returns the PNG path, or None when conversion fails."""
+def safe_texture_path(source_path, temp_dir, mat_index, texture_type):
+    """Return a PNG/JPEG path the SketchUp writer can open without aborting.
+
+    System.Drawing often fails on Mac, which used to clear every texture and leave
+    SketchUp on the default colour. Fall back to macOS `sips`, then a plain copy
+    of already-safe formats.
+    """
+    if not source_path:
+        return None
+    out_png = os.path.join(temp_dir, "mat{}_tex{}.png".format(mat_index, int(texture_type)))
+    ext = os.path.splitext(source_path)[1].lower()
+
     try:
         from System.Drawing import Bitmap
         from System.Drawing.Imaging import ImageFormat
-    except Exception:
-        return None
-    try:
         bitmap = Bitmap(source_path)
-    except Exception:
-        return None
-    try:
-        if bitmap.Width < 1 or bitmap.Height < 1:
-            return None
-        out_path = os.path.join(
-            temp_dir, "mat{}_tex{}.png".format(mat_index, int(texture_type)))
-        bitmap.Save(out_path, ImageFormat.Png)
-        if os.path.isfile(out_path) and os.path.getsize(out_path) >= 32:
-            return out_path
-    except Exception:
-        return None
-    finally:
         try:
+            if bitmap.Width > 0 and bitmap.Height > 0:
+                bitmap.Save(out_png, ImageFormat.Png)
+                if os.path.isfile(out_png) and os.path.getsize(out_png) >= 32:
+                    return out_png
+        finally:
             bitmap.Dispose()
+    except Exception:
+        pass
+
+    if sys.platform == "darwin":
+        try:
+            import subprocess
+            result = subprocess.call(
+                ["sips", "-s", "format", "png", source_path, "--out", out_png],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if result == 0 and os.path.isfile(out_png) and os.path.getsize(out_png) >= 32:
+                return out_png
+        except Exception:
+            pass
+
+    # Already a common format SketchUp usually accepts — copy to a stable temp path.
+    if ext in (".png", ".jpg", ".jpeg"):
+        dest = out_png if ext == ".png" else out_png[:-4] + ext
+        try:
+            shutil.copy2(source_path, dest)
+            if os.path.isfile(dest) and os.path.getsize(dest) >= 32:
+                return dest
         except Exception:
             pass
     return None
 
 
+def sync_pbr_base_color_to_bitmap(mat):
+    """Physically Based materials keep the wood map on PBR_BaseColor; SketchUp
+    reads the classic bitmap slot first. Copy the path across when needed."""
+    try:
+        bitmap = mat.GetBitmapTexture()
+        if bitmap is not None and (getattr(bitmap, "FileName", None) or "").strip():
+            return False
+    except Exception:
+        pass
+    pbr_type = getattr(Rhino.DocObjects.TextureType, "PBR_BaseColor", None)
+    if pbr_type is None:
+        return False
+    try:
+        texture = mat.GetTexture(pbr_type)
+    except Exception:
+        texture = None
+    filename = ""
+    if texture is not None:
+        filename = (getattr(texture, "FileName", None) or "").strip()
+    if not filename:
+        return False
+    try:
+        return bool(mat.SetBitmapTexture(filename))
+    except Exception:
+        return False
+
+
 def with_textures_prepared(callback):
-    """Point materials at temporary PNG textures for the write. Clear only links
-    that cannot be resolved or converted. Restore original paths afterwards."""
+    """Point materials at temporary safe textures for the write. Restore original
+    paths afterwards. Prints how many maps were kept vs cleared."""
     backups = []
     types = texture_types()
     temp_dir = tempfile.mkdtemp(prefix=".np-skp-tex-")
+    kept = 0
+    cleared = 0
+    synced = 0
     try:
         for index in range(sc.doc.Materials.Count):
             mat = sc.doc.Materials[index]
             if mat is None:
                 continue
+            if sync_pbr_base_color_to_bitmap(mat):
+                synced += 1
+                sc.doc.Materials.Modify(mat, index, True)
+                mat = sc.doc.Materials[index]
             changes = []
             changed = False
             for texture_type in types:
@@ -181,19 +235,25 @@ def with_textures_prepared(callback):
                 if not filename:
                     continue
                 resolved = resolve_texture_path(filename)
-                safe_path = encode_texture_png(
+                safe_path = safe_texture_path(
                     resolved, temp_dir, index, texture_type) if resolved else None
                 if safe_path:
                     texture.FileName = safe_path
                     if mat.SetTexture(texture, texture_type):
                         changes.append((texture_type, filename))
                         changed = True
-                elif mat.SetTexture(Rhino.DocObjects.Texture(), texture_type):
-                    changes.append((texture_type, filename))
-                    changed = True
+                        kept += 1
+                else:
+                    # Missing / unconvertible — clear so Rhino does not abort.
+                    if mat.SetTexture(Rhino.DocObjects.Texture(), texture_type):
+                        changes.append((texture_type, filename))
+                        changed = True
+                        cleared += 1
             if changed:
                 sc.doc.Materials.Modify(mat, index, True)
                 backups.append((index, changes))
+        print("SketchUp materials: {} texture(s) prepared, {} cleared, {} PBR map(s) "
+              "copied to bitmap.".format(kept, cleared, synced))
         return callback()
     finally:
         for index, changes in backups:

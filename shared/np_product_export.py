@@ -251,6 +251,9 @@ def export_product(inst_id, out_path, include_object, suffix, write_selected,
 
     Staging always uses the system temp directory (never the user's export folder)
     so leftover stage dirs do not appear next to finals in Finder / iCloud Drive.
+
+    validate_staged: optional callable(staged_path, out_path). When omitted,
+    validate_staged_file() is used. SketchUp passes a stricter check (size + zip).
     """
     instance = sc.doc.Objects.FindId(inst_id)
     if not isinstance(instance, Rhino.DocObjects.InstanceObject):

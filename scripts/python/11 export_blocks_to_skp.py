@@ -31,6 +31,11 @@ import sys
 import tempfile
 import zipfile
 
+try:
+    import importlib
+except ImportError:
+    importlib = None
+
 import Rhino
 import rhinoscriptsyntax as rs
 import scriptcontext as sc
@@ -41,6 +46,15 @@ if SHARED_DIR not in sys.path:
     sys.path.insert(0, SHARED_DIR)
 
 import np_product_export as product
+
+# Force Update can replace shared/*.py while Rhino still holds the old module.
+try:
+    if importlib and hasattr(importlib, "reload"):
+        product = importlib.reload(product)
+    else:
+        product = reload(product)  # noqa: F821 - IronPython 2.7
+except Exception:
+    pass
 
 
 TEMP_SUFFIX = "__npskp__"

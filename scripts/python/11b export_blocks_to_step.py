@@ -22,6 +22,11 @@ import os
 import re
 import sys
 
+try:
+    import importlib
+except ImportError:
+    importlib = None
+
 import Rhino
 import rhinoscriptsyntax as rs
 import scriptcontext as sc
@@ -31,6 +36,14 @@ if SHARED_DIR not in sys.path:
     sys.path.insert(0, SHARED_DIR)
 
 import np_product_export as product
+
+try:
+    if importlib and hasattr(importlib, "reload"):
+        product = importlib.reload(product)
+    else:
+        product = reload(product)  # noqa: F821 - IronPython 2.7
+except Exception:
+    pass
 
 
 # AP214 keeps colours and layer names; AP203 would drop them.

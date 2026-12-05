@@ -20,6 +20,12 @@ every Bitmap/PBR Filename, Export solids, then inject packaged maps as
 path="./file" next to material.xml. Final .skp is refused if any np-skp-tex /
 /var/folders / ../ texture path remains. Keep ~0.4–2 MB (no per-face JPEG
 copies, no cross-folder ../ links SketchUp cannot resolve).
+0.1.110: Rhino's .skp is not a bare zip — it starts with a ~69-byte
+"SketchUp Model" / version / VFF header, then the zip. Rebuilding the archive
+with zipfile alone dropped that header and SketchUp opened with
+"This does not appear to be a SketchUp model!". Texture inject now rewrites
+only the zip body and prepends the original Rhino header; exports without
+that header are refused.
 
 The origin of each file is the product's SKU insertion marker when it has one,
 else the block insertion point. If a file with that name already exists, it is
@@ -1254,17 +1260,107 @@ def with_wood_layers_consolidated(callback):
                 pass
 
 
-def rewrite_skp_zip(work_dir, skp_path):
-    """Repack work_dir over skp_path."""
-    fd, tmp_skp = tempfile.mkstemp(prefix="np-skp-", suffix=".skp")
-    os.close(fd)
+def skp_container_prefix(data):
+    """Bytes before the ZIP local-file header (SketchUp Model / VFF), or empty."""
+    if not data:
+        return b""
+    pk = data.find(b"PK\x03\x04")
+    if pk <= 0:
+        return b""
+    return data[:pk]
+
+
+def skp_has_sketchup_header(path):
+    """True when the file starts with the SketchUp Model marker SketchUp requires."""
+    if not path or not os.path.isfile(path):
+        return False
     try:
-        with zipfile.ZipFile(tmp_skp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for root, _dirs, files in os.walk(work_dir):
-                for name in files:
-                    full = os.path.join(root, name)
-                    rel = os.path.relpath(full, work_dir).replace("\\", "/")
-                    zout.write(full, rel)
+        with open(path, "rb") as handle:
+            head = handle.read(48)
+    except Exception:
+        return False
+    return (
+        head.startswith(b"\xff\xfe\xff\x0e")
+        and b"S\x00k\x00e\x00t\x00c\x00h\x00U\x00p" in head
+    )
+
+
+def _skp_work_members(work_dir):
+    """Map archive-relative paths to files under work_dir."""
+    members = {}
+    for root, _dirs, files in os.walk(work_dir):
+        for name in files:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, work_dir).replace("\\", "/")
+            members[rel] = full
+    return members
+
+
+def _skp_member_order(skp_path, members):
+    """Prefer Rhino's original entry order; append any new members sorted."""
+    ordered = []
+    seen = set()
+    try:
+        with zipfile.ZipFile(skp_path, "r") as zin:
+            for name in zin.namelist():
+                if name.endswith("/") or name not in members or name in seen:
+                    continue
+                ordered.append(name)
+                seen.add(name)
+    except Exception:
+        pass
+    for name in sorted(members.keys()):
+        if name not in seen:
+            ordered.append(name)
+    return ordered
+
+
+def rewrite_skp_zip(work_dir, skp_path):
+    """Repack work_dir over skp_path, keeping Rhino's SketchUp container header.
+
+    Modern Rhino/SketchUp .skp files are a short proprietary header
+    (\"SketchUp Model\" + version + VFF) followed by a ZIP whose local-file
+    offsets count from the first PK, not from byte 0 of the file. A plain
+    zipfile rebuild that starts at PK makes SketchUp report
+    \"This does not appear to be a SketchUp model!\".
+    """
+    try:
+        with open(skp_path, "rb") as handle:
+            original = handle.read()
+    except Exception:
+        original = b""
+    prefix = skp_container_prefix(original)
+    if not prefix or not skp_has_sketchup_header(skp_path):
+        raise RuntimeError(
+            "Rhino SketchUp export for {} is missing the SketchUp Model "
+            "header — refusing to rewrite (would produce a plain zip "
+            "SketchUp rejects). Force Update to 0.1.110+, restart Rhino, "
+            "and re-export.".format(os.path.basename(skp_path)))
+
+    members = _skp_work_members(work_dir)
+    if not members:
+        raise RuntimeError(
+            "No files to pack into SketchUp archive {}".format(
+                os.path.basename(skp_path)))
+    ordered = _skp_member_order(skp_path, members)
+
+    fd_zip, tmp_zip = tempfile.mkstemp(prefix="np-skp-body-", suffix=".zip")
+    os.close(fd_zip)
+    fd_skp, tmp_skp = tempfile.mkstemp(prefix="np-skp-", suffix=".skp")
+    os.close(fd_skp)
+    try:
+        # Build the ZIP with offsets from 0, then prepend the Rhino header.
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for rel in ordered:
+                zout.write(members[rel], rel)
+        with open(tmp_skp, "wb") as out_f:
+            out_f.write(prefix)
+            with open(tmp_zip, "rb") as body_f:
+                shutil.copyfileobj(body_f, out_f)
+        if not skp_has_sketchup_header(tmp_skp) or not zipfile.is_zipfile(tmp_skp):
+            raise RuntimeError(
+                "Rewritten SketchUp file for {} failed header/zip checks.".format(
+                    os.path.basename(skp_path)))
         if hasattr(os, "replace"):
             os.replace(tmp_skp, skp_path)
         else:
@@ -1272,11 +1368,12 @@ def rewrite_skp_zip(work_dir, skp_path):
                 os.remove(skp_path)
             os.rename(tmp_skp, skp_path)
     finally:
-        if os.path.isfile(tmp_skp):
-            try:
-                os.remove(tmp_skp)
-            except Exception:
-                pass
+        for path in (tmp_zip, tmp_skp):
+            if os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
 
 
 def embed_textures_into_skp(skp_path, stage_dir=None):
@@ -1432,6 +1529,12 @@ def validate_skp_staged(staged_path, out_path):
     """Block promoting corrupt, texture-bloated, or temp-linked SketchUp writes."""
     product.validate_staged_file(
         staged_path, out_path, min_bytes=64, max_bytes=MAX_REASONABLE_SKP_BYTES)
+    if not skp_has_sketchup_header(staged_path):
+        raise RuntimeError(
+            "Staged SketchUp file for {} is missing the SketchUp Model "
+            "header (plain zip rewrite) — refusing to overwrite. "
+            "Force Update to 0.1.110+, restart Rhino, and re-export.".format(
+                os.path.basename(out_path)))
     if not zipfile.is_zipfile(staged_path):
         raise RuntimeError(
             "Staged SketchUp file for {} is not a valid zip/.skp — refusing to overwrite.".format(
@@ -1440,7 +1543,7 @@ def validate_skp_staged(staged_path, out_path):
         raise RuntimeError(
             "SketchUp file for {} still references external/temp texture "
             "paths (np-skp-tex /var/folders) — refusing to overwrite. "
-            "Force Update to 0.1.109+, restart Rhino, and re-export.".format(
+            "Force Update to 0.1.110+, restart Rhino, and re-export.".format(
                 os.path.basename(out_path)))
 
 
@@ -1472,10 +1575,15 @@ def write_skp(path):
             print(
                 "SketchUp materials: embedded texture(s) into {} material folder(s) "
                 "inside the .skp (relative ./ paths only).".format(embedded))
+            if not skp_has_sketchup_header(path):
+                raise RuntimeError(
+                    "After embed, {} lost its SketchUp Model header — "
+                    "not promoting. Force Update to 0.1.110+ and restart Rhino.".format(
+                        os.path.basename(path)))
             if skp_lists_external_textures(path):
                 raise RuntimeError(
                     "After embed, {} still has external/temp texture paths — "
-                    "not promoting. Force Update to 0.1.109+ and restart Rhino.".format(
+                    "not promoting. Force Update to 0.1.110+ and restart Rhino.".format(
                         os.path.basename(path)))
 
         with_wood_layers_consolidated(export_then_embed)

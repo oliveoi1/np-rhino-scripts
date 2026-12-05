@@ -8,12 +8,14 @@ insertion markers are left out of the file so they do not show in SketchUp.
 Setup layers are not turned off for the write (that made SketchUp drop most
 nested product geometry).
 
-Materials: Most NP maple faces are MaterialFromLayer. Temporary export copies
-bake those to MaterialFromObject (layer material index) so Export sees object
-materials with bitmaps. Maps are also localized to ASCII paths (packaged
-materials/ preferred). Rhino 8's SKP writer still often leaves hasTexture="0";
-after Export we inject packaged maple / plywood-edge images into materials/*
-inside the .skp zip and rewrite material.xml — that is what puts grain in the
+Materials: Most NP maple faces stay MaterialFromLayer. Maps are localized once
+per unique source image to a shared ASCII path under system temp (packaged
+materials/ preferred) so the material table — and each layer that uses it —
+points at one file. Do not bake ByLayer onto MaterialFromObject per nested
+object: that made Rhino emit one materials/* folder per face and balloon the
+.skp to tens of MB. Rhino 8's SKP writer still often leaves hasTexture="0";
+after Export we inject packaged maple / plywood-edge images into matching
+materials/* folders and rewrite material.xml — that is what puts grain in the
 file when Export alone does not.
 
 The origin of each file is the product's SKU insertion marker when it has one,
@@ -231,13 +233,24 @@ def is_risky_texture_path(path):
     return any(marker in lower for marker in markers)
 
 
-def ascii_texture_basename(mat_index, tag, ext):
+def ascii_texture_basename(key, tag, ext):
     """Simple ASCII filename with no spaces for OpenImageIO / SketchUp."""
     safe_tag = re.sub(r"[^a-zA-Z0-9]+", "", tag or "tex") or "tex"
     safe_ext = ext if ext in SAFE_TEXTURE_EXTENSIONS else ".png"
     if safe_ext == ".jpeg":
         safe_ext = ".jpg"
-    return "np_mat{}_{}{}".format(int(mat_index), safe_tag, safe_ext)
+    safe_key = re.sub(r"[^a-zA-Z0-9]+", "", str(key)) or "x"
+    return "np_tex{}_{}{}".format(safe_key, safe_tag, safe_ext)
+
+
+def texture_cache_key(path):
+    """Stable key so one source image maps to one staged file for the write."""
+    if not path:
+        return None
+    try:
+        return os.path.normcase(os.path.abspath(path))
+    except Exception:
+        return os.path.normcase(path)
 
 
 def guess_packaged_texture(mat_name):
@@ -496,11 +509,14 @@ def copy_texture_simple(source_path, dest_path):
     return None
 
 
-def stage_safe_texture(source_path, stage_dir, mat_index, tag, preferred_fallback=None):
-    """Copy or re-encode a texture beside the staged .skp with an ASCII name.
+def stage_safe_texture(source_path, stage_dir, mat_index, tag, preferred_fallback=None,
+                       cache=None):
+    """Copy or re-encode a texture to system temp with an ASCII name.
 
     Google Drive / spaces paths often exist for os.path.isfile but fail inside
     Rhino's SketchUp writer. Always stage a local simple-named copy for Export.
+    When cache is provided, the same absolute source path reuses one staged file
+    for the whole write (one maple JPEG shared across every material/layer).
     """
     if not stage_dir:
         return None
@@ -525,47 +541,61 @@ def stage_safe_texture(source_path, stage_dir, mat_index, tag, preferred_fallbac
             candidates.insert(0, packaged)
 
     for resolved in candidates:
+        key = texture_cache_key(resolved)
+        if cache is not None and key and key in cache:
+            return cache[key]
         ext = texture_extension(resolved)
+        file_key = abs(hash(key)) % 100000000 if key else int(mat_index)
         if is_safe_texture(resolved):
-            dest = os.path.join(stage_dir, ascii_texture_basename(mat_index, tag, ext))
+            dest = os.path.join(stage_dir, ascii_texture_basename(file_key, tag, ext))
             staged = copy_texture_simple(resolved, dest)
             if staged:
+                if cache is not None and key:
+                    cache[key] = staged
                 return staged
         # Unsafe / unreadable — try re-encode from this candidate.
-        dest_png = os.path.join(stage_dir, ascii_texture_basename(mat_index, tag, ".png"))
+        dest_png = os.path.join(stage_dir, ascii_texture_basename(file_key, tag, ".png"))
         encoded = encode_texture_png(resolved, dest_png)
         if encoded:
+            if cache is not None and key:
+                cache[key] = encoded
             return encoded
     return None
 
 
-def stage_from_render_texture(rt, stage_dir, mat_index, tag, preferred_fallback=None):
+def stage_from_render_texture(rt, stage_dir, mat_index, tag, preferred_fallback=None,
+                              cache=None):
     filename = render_texture_filename(rt)
     if filename:
         staged = stage_safe_texture(
-            filename, stage_dir, mat_index, tag, preferred_fallback=preferred_fallback)
+            filename, stage_dir, mat_index, tag,
+            preferred_fallback=preferred_fallback, cache=cache)
         if staged:
             return staged
-    dest_png = os.path.join(stage_dir, ascii_texture_basename(mat_index, tag + "bake", ".png"))
+    dest_png = os.path.join(
+        stage_dir, ascii_texture_basename(int(mat_index), tag + "bake", ".png"))
     return save_render_texture_image(rt, dest_png)
 
 
-def extract_basecolor_file(mat, stage_dir, mat_index):
+def extract_basecolor_file(mat, stage_dir, mat_index, cache=None):
     """Return an absolute local JPEG/PNG path for this material's colour map."""
     packaged = guess_packaged_texture(getattr(mat, "Name", None))
     for kind, value in collect_basecolor_sources(mat):
         if kind == "path":
             staged = stage_safe_texture(
-                value, stage_dir, mat_index, "base", preferred_fallback=packaged)
+                value, stage_dir, mat_index, "base",
+                preferred_fallback=packaged, cache=cache)
             if staged:
                 return staged
         elif kind == "render":
             staged = stage_from_render_texture(
-                value, stage_dir, mat_index, "base", preferred_fallback=packaged)
+                value, stage_dir, mat_index, "base",
+                preferred_fallback=packaged, cache=cache)
             if staged:
                 return staged
     if packaged:
-        return stage_safe_texture(packaged, stage_dir, mat_index, "base")
+        return stage_safe_texture(
+            packaged, stage_dir, mat_index, "base", cache=cache)
     return None
 
 
@@ -727,37 +757,21 @@ def with_textures_prepared(export_path, callback):
     """Stage local ASCII-named texture copies and retarget materials for Export.
 
     Drive / spaces FileNames often resolve on disk but fail inside OpenImageIO.
-    We copy maps next to the staged .skp, retarget classic + RenderMaterial
-    Filename, then restore the original links after the write.
+    We copy each unique source image once under system temp, retarget classic +
+    RenderMaterial Filename (MaterialFromLayer keeps using the same table entry),
+    then restore the original links after the write.
     """
     backups = []
     types = texture_types()
-    stage_dir = os.path.dirname(export_path) if export_path else None
     tex_dir = None
     prepared = 0
     cleared = 0
     localized = 0
     baked_solid = 0
+    shared_cache = {}
     try:
-        # Prefer /tmp-style local dir when the export folder itself is on Drive.
-        tex_parent = stage_dir
-        if not tex_parent or not os.path.isdir(tex_parent) or is_risky_texture_path(tex_parent):
-            tex_parent = tempfile.gettempdir()
-        try:
-            if stage_dir and os.path.isdir(stage_dir) and not is_risky_texture_path(stage_dir):
-                tex_dir = tempfile.mkdtemp(prefix=".np-skp-tex-", dir=stage_dir)
-            else:
-                if stage_dir and not os.path.isdir(stage_dir):
-                    try:
-                        os.makedirs(stage_dir)
-                    except Exception:
-                        pass
-                if stage_dir and os.path.isdir(stage_dir) and not is_risky_texture_path(stage_dir):
-                    tex_dir = tempfile.mkdtemp(prefix=".np-skp-tex-", dir=stage_dir)
-                else:
-                    tex_dir = tempfile.mkdtemp(prefix="np-skp-tex-")
-        except Exception:
-            tex_dir = tempfile.mkdtemp(prefix="np-skp-tex-")
+        # Always system temp — never beside the user's export / iCloud folder.
+        tex_dir = tempfile.mkdtemp(prefix="np-skp-tex-")
 
         for index in range(sc.doc.Materials.Count):
             mat = sc.doc.Materials[index]
@@ -766,7 +780,7 @@ def with_textures_prepared(export_path, callback):
             snap = snapshot_material(mat)
             backups.append((index, snap))
 
-            base_path = extract_basecolor_file(mat, tex_dir, index)
+            base_path = extract_basecolor_file(mat, tex_dir, index, cache=shared_cache)
             base_types = set()
             for type_name in ("Bitmap", "PBR_BaseColor"):
                 texture_type = getattr(Rhino.DocObjects.TextureType, type_name, None)
@@ -798,7 +812,7 @@ def with_textures_prepared(export_path, callback):
                     continue
                 staged = stage_safe_texture(
                     filename, tex_dir, index, "t{}".format(int(texture_type)),
-                    preferred_fallback=packaged)
+                    preferred_fallback=packaged, cache=shared_cache)
                 if staged and set_material_file_texture(mat, texture_type, staged):
                     prepared += 1
                     localized += 1
@@ -811,8 +825,9 @@ def with_textures_prepared(export_path, callback):
 
         print(
             "SketchUp materials: {} texture(s) prepared, {} localized to ASCII "
-            "paths, {} cleared, {} solid-only (restored after write).".format(
-                prepared, localized, cleared, baked_solid))
+            "paths ({} unique file(s)), {} cleared, {} solid-only "
+            "(restored after write).".format(
+                prepared, localized, len(shared_cache), cleared, baked_solid))
         return callback()
     finally:
         for index, snap in backups:
@@ -824,8 +839,7 @@ def with_textures_prepared(export_path, callback):
                 sc.doc.Materials.Modify(mat, index, True)
             except Exception:
                 pass
-        if tex_dir:
-            shutil.rmtree(tex_dir, ignore_errors=True)
+        product.remove_tree(tex_dir)
 
 
 def with_clean_temp_names(callback):
@@ -951,13 +965,20 @@ def packaged_texture_for_sketchup_material(folder_name):
     return None, None
 
 
+# Healthy NP product SKPs are ~0.4–2 MB after one maple embed. 0.1.104 MaterialFromObject
+# bake produced 60–90 MB files by duplicating the JPEG into hundreds of materials/*.
+MAX_REASONABLE_SKP_BYTES = 12 * 1024 * 1024
+MAX_EMBEDS_PER_SOURCE = 12
+
+
 def embed_textures_into_skp(skp_path):
     """Inject packaged wood maps into a Rhino-exported .skp (zip).
 
     Rhino's SketchUp writer emits hasTexture=\"0\" colour-only materials even when
     Material.FileName is a valid local JPEG. SketchUp-authored files store the
     image under materials/<Name>/ and set hasTexture=\"1\". We rewrite the zip
-    the same way after Export.
+    the same way after Export. Refuses to multiply one source image across an
+    absurd number of materials/* folders (that is the 0.1.104 bloat failure).
     """
     if not skp_path or not os.path.isfile(skp_path) or not zipfile.is_zipfile(skp_path):
         return 0
@@ -972,6 +993,8 @@ def embed_textures_into_skp(skp_path):
             return 0
 
         rgb_cache = {}
+        per_source = {}
+        planned = []
         for folder in os.listdir(materials_root):
             mat_dir = os.path.join(materials_root, folder)
             xml_path = os.path.join(mat_dir, "material.xml")
@@ -980,6 +1003,19 @@ def embed_textures_into_skp(skp_path):
             source, filename = packaged_texture_for_sketchup_material(folder)
             if not source or not filename or not os.path.isfile(source):
                 continue
+            key = texture_cache_key(source) or source
+            per_source[key] = per_source.get(key, 0) + 1
+            planned.append((folder, mat_dir, xml_path, source, filename, key))
+
+        for key, count in per_source.items():
+            if count > MAX_EMBEDS_PER_SOURCE:
+                raise RuntimeError(
+                    "SketchUp export listed {} material folders for the same wood map "
+                    "({}). Refusing to embed — that balloons the .skp. Keep "
+                    "MaterialFromLayer and re-export after updating.".format(
+                        count, os.path.basename(key)))
+
+        for _folder, mat_dir, xml_path, source, filename, _key in planned:
             if source not in rgb_cache:
                 rgb_cache[source] = image_average_rgb(source)
             rgb = rgb_cache[source]
@@ -988,7 +1024,7 @@ def embed_textures_into_skp(skp_path):
             except Exception:
                 existing = ""
             match = re.search(r'name="([^"]+)"', existing)
-            mat_name = match.group(1) if match else folder
+            mat_name = match.group(1) if match else os.path.basename(mat_dir)
             dest_image = os.path.join(mat_dir, filename)
             try:
                 shutil.copy2(source, dest_image)
@@ -1007,8 +1043,7 @@ def embed_textures_into_skp(skp_path):
         if embedded <= 0:
             return 0
 
-        fd, tmp_skp = tempfile.mkstemp(prefix="np-skp-", suffix=".skp",
-                                      dir=os.path.dirname(skp_path) or None)
+        fd, tmp_skp = tempfile.mkstemp(prefix="np-skp-", suffix=".skp")
         os.close(fd)
         try:
             with zipfile.ZipFile(tmp_skp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
@@ -1031,7 +1066,17 @@ def embed_textures_into_skp(skp_path):
                     pass
         return embedded
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        product.remove_tree(work)
+
+
+def validate_skp_staged(staged_path, out_path):
+    """Block promoting corrupt or texture-bloated SketchUp writes."""
+    product.validate_staged_file(
+        staged_path, out_path, min_bytes=64, max_bytes=MAX_REASONABLE_SKP_BYTES)
+    if not zipfile.is_zipfile(staged_path):
+        raise RuntimeError(
+            "Staged SketchUp file for {} is not a valid zip/.skp — refusing to overwrite.".format(
+                os.path.basename(out_path)))
 
 
 def write_skp(path):
@@ -1066,7 +1111,9 @@ def write_skp(path):
 
 
 def export_instance(inst_id, out_path):
-    return product.export_product(inst_id, out_path, include_object, TEMP_SUFFIX, write_skp)
+    return product.export_product(
+        inst_id, out_path, include_object, TEMP_SUFFIX, write_skp,
+        validate_staged=validate_skp_staged)
 
 
 def main():

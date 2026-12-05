@@ -523,7 +523,7 @@ Run tools from the **NP** launcher (`np_launcher.py`) or the **NPP** tool panel 
 
 **Overwrite:** An existing `.skp` with the same name is overwritten after the new export succeeds.
 
-**Materials:** Uses Rhino's Export command. NP-Maple maps often live on Google Drive paths with spaces; OpenImageIO fails on those and SketchUp falls back to cyan diffuse. Export copies every usable JPEG/PNG to a local temp folder with simple ASCII names (`np_mat0_base.jpg`), prefers the packaged `materials/` copy when Drive cannot be read, and retargets classic bitmap + `PBR_BaseColor` + RenderMaterial `Filename` for the write. Watch the command line for `SketchUp materials: X texture(s) prepared… Y localized…` — localized should be > 0 for NP-Maple. Nested blocks stay nested. Original material links are restored after.
+**Materials:** Uses Rhino's Export command. NP-Maple maps often live on Google Drive paths with spaces; OpenImageIO fails on those and SketchUp falls back to cyan diffuse. Export copies each unique JPEG/PNG once under system temp with a simple ASCII name, prefers the packaged `materials/` copy when Drive cannot be read, and retargets the shared material table (MaterialFromLayer unchanged) so every layer using maple points at one file. After Export, packaged maple / plywood-edge images are injected into matching `materials/*` folders inside the `.skp` zip (`hasTexture="1"`). Watch the command line for `SketchUp materials: X texture(s) prepared… Y localized…` — localized should be > 0 for NP-Maple. Nested blocks stay nested. Staging never uses the user's export folder. Original material links are restored after.
 
 ---
 

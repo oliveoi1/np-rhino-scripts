@@ -115,6 +115,43 @@ def replace_export(staged_path, out_path):
     os.rename(staged_path, out_path)
 
 
+def remove_tree(path):
+    """Best-effort rmtree; retries briefly so sync clients can release locks."""
+    if not path or not os.path.isdir(path):
+        return
+    for _attempt in range(4):
+        try:
+            shutil.rmtree(path)
+            if not os.path.isdir(path):
+                return
+        except Exception:
+            pass
+        try:
+            import time
+            time.sleep(0.05)
+        except Exception:
+            pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def validate_staged_file(staged_path, out_path, min_bytes=64, max_bytes=None):
+    """Refuse to promote a staged write that is missing, tiny, or absurdly large."""
+    label = os.path.basename(out_path or staged_path or "export")
+    if not staged_path or not os.path.isfile(staged_path):
+        raise RuntimeError("Staged export missing for {}".format(label))
+    size = os.path.getsize(staged_path)
+    if size < min_bytes:
+        raise RuntimeError(
+            "Staged export for {} is only {} bytes — refusing to overwrite the final file.".format(
+                label, size))
+    if max_bytes is not None and size > max_bytes:
+        raise RuntimeError(
+            "Staged export for {} is {:.1f} MB (limit {:.1f} MB) — refusing to overwrite. "
+            "Textures were likely duplicated inside the file; delete leftover .np-export-* "
+            "folders and re-export after updating.".format(
+                label, size / (1024.0 * 1024.0), max_bytes / (1024.0 * 1024.0)))
+
+
 def temp_definition_name(name, suffix):
     base = (name or "block") + suffix
     candidate = base
@@ -125,54 +162,13 @@ def temp_definition_name(name, suffix):
     return candidate
 
 
-def layer_material_index(layer_index):
-    """Classic material table index assigned to a layer, or -1."""
-    if layer_index is None or layer_index < 0:
-        return -1
-    layer = sc.doc.Layers.FindIndex(layer_index)
-    if layer is None:
-        return -1
-    for attr in ("RenderMaterialIndex", "MaterialIndex"):
-        try:
-            value = int(getattr(layer, attr))
-        except Exception:
-            continue
-        if value >= 0:
-            return value
-    return -1
-
-
-def bake_export_attributes(obj):
-    """Copy object attrs with MaterialFromObject so SketchUp Export sees bitmaps.
-
-    Most NP maple geometry is MaterialFromLayer. Rhino's SKP writer often emits
-    only the layer colour for ByLayer objects even when the layer material has a
-    localized JPEG — bake the resolved material onto the temporary export copy.
-    Returns (attributes, baked) where baked is True when source/index changed.
-    """
-    attrs = obj.Attributes.Duplicate()
-    from_object = Rhino.DocObjects.ObjectMaterialSource.MaterialFromObject
-    source = attrs.MaterialSource
-    resolved = -1
-    if source == from_object and attrs.MaterialIndex >= 0:
-        resolved = attrs.MaterialIndex
-    else:
-        resolved = layer_material_index(attrs.LayerIndex)
-        if resolved < 0 and attrs.MaterialIndex >= 0:
-            resolved = attrs.MaterialIndex
-    if resolved < 0:
-        return attrs, False
-    baked = (source != from_object) or (attrs.MaterialIndex != resolved)
-    attrs.MaterialSource = from_object
-    attrs.MaterialIndex = resolved
-    return attrs, baked
-
-
 def clean_definition(idef, cache, temp_indices, include_object, suffix):
     """Reuse an intact definition or build a filtered copy, keeping nested transforms.
 
-    Temporary copies also bake ByLayer/ByParent materials onto MaterialFromObject
-    so exporters that only read object materials (SketchUp) get maple bitmaps.
+    Keeps each object's original MaterialFromLayer / MaterialFromObject source.
+    SketchUp wood maps come from localizing the shared material table (and
+    post-Export zip inject) — not from baking ByLayer onto every nested object,
+    which made Rhino emit one material folder per face and balloon .skp size.
     """
     if idef.Index in cache:
         return cache[idef.Index]
@@ -184,9 +180,6 @@ def clean_definition(idef, cache, temp_indices, include_object, suffix):
         if not include_object(obj):
             changed = True
             continue
-        attrs, baked = bake_export_attributes(obj)
-        if baked:
-            changed = True
         if isinstance(obj, Rhino.DocObjects.InstanceObject):
             child = obj.InstanceDefinition
             if child is None:
@@ -200,10 +193,10 @@ def clean_definition(idef, cache, temp_indices, include_object, suffix):
                 changed = True
             child_id = sc.doc.InstanceDefinitions[child_index].Id
             geometries.append(Rhino.Geometry.InstanceReferenceGeometry(child_id, obj.InstanceXform))
-            attributes.append(attrs)
+            attributes.append(obj.Attributes.Duplicate())
         else:
             geometries.append(obj.Geometry.Duplicate())
-            attributes.append(attrs)
+            attributes.append(obj.Attributes.Duplicate())
     if not geometries:
         result = None
     elif not changed:
@@ -252,8 +245,13 @@ def export_origin(instance):
     return markers[0], (ORIGIN_SKU_MULTIPLE if distinct else ORIGIN_SKU)
 
 
-def export_product(inst_id, out_path, include_object, suffix, write_selected):
-    """Export only the cleaned instance, replacing the destination after validation."""
+def export_product(inst_id, out_path, include_object, suffix, write_selected,
+                   validate_staged=None):
+    """Export only the cleaned instance, replacing the destination after validation.
+
+    Staging always uses the system temp directory (never the user's export folder)
+    so leftover stage dirs do not appear next to finals in Finder / iCloud Drive.
+    """
     instance = sc.doc.Objects.FindId(inst_id)
     if not isinstance(instance, Rhino.DocObjects.InstanceObject):
         return False
@@ -271,9 +269,8 @@ def export_product(inst_id, out_path, include_object, suffix, write_selected):
         origin_point, origin_kind = export_origin(instance)
         to_origin = Rhino.Geometry.Transform.Translation(
             Rhino.Geometry.Point3d.Origin - origin_point)
-        copy_attrs, _baked = bake_export_attributes(instance)
         copy_id = sc.doc.Objects.AddInstanceObject(
-            clean_index, to_origin * instance.InstanceXform, copy_attrs)
+            clean_index, to_origin * instance.InstanceXform, instance.Attributes.Duplicate())
         if not copy_id or not rs.IsObject(copy_id):
             return False
 
@@ -282,11 +279,17 @@ def export_product(inst_id, out_path, include_object, suffix, write_selected):
         if list(rs.SelectedObjects() or []) != [copy_id]:
             raise RuntimeError("Could not select the temporary export copy")
 
-        stage_dir = tempfile.mkdtemp(prefix=".np-export-", dir=os.path.dirname(out_path))
+        # System temp only — never beside the user's chosen export folder (iCloud
+        # / Finder leftover .np-export-* dirs and locked rmtree failures).
+        stage_dir = tempfile.mkdtemp(prefix="np-export-")
         staged_path = os.path.join(stage_dir, os.path.basename(out_path))
         check_cancelled()
         write_selected(staged_path)
         check_cancelled()
+        if validate_staged:
+            validate_staged(staged_path, out_path)
+        else:
+            validate_staged_file(staged_path, out_path)
         replace_export(staged_path, out_path)
         return origin_kind
     finally:
@@ -295,8 +298,7 @@ def export_product(inst_id, out_path, include_object, suffix, write_selected):
                 rs.DeleteObject(copy_id)
             remove_temp_definitions(temp_indices)
         finally:
-            if stage_dir:
-                shutil.rmtree(stage_dir, ignore_errors=True)
+            remove_tree(stage_dir)
 
 
 def has_sku_marker(inst_id):

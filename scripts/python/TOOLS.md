@@ -523,7 +523,7 @@ Run tools from the **NP** launcher (`np_launcher.py`) or the **NPP** tool panel 
 
 **Overwrite:** An existing `.skp` with the same name is overwritten after the new export succeeds.
 
-**Materials:** Uses Rhino's Export command. Linked textures are converted to temporary PNG/JPEG files for the write (including via macOS `sips` when needed) because Rhino 8 can quit hard inside OpenImageIO on some original formats. Physically Based base-colour maps are copied into the bitmap slot SketchUp uses. The command line reports how many textures were prepared vs cleared. Original material links in the Rhino file are left as they were.
+**Materials:** Uses Rhino's Export command. File textures are cleared for the write only (Rhino 8 can quit hard inside OpenImageIO on linked maps). Each material keeps a solid diffuse colour from its Physically Based base colour or material diffuse, so SketchUp gets maple / steel / edge colours instead of one default beige. Nested blocks stay nested. Original materials in the Rhino file are restored after. Wood-grain image maps are not embedded.
 
 ---
 

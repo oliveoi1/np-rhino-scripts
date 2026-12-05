@@ -142,11 +142,11 @@ def validate_staged_file(staged_path, out_path, min_bytes=64, max_bytes=None):
     size = os.path.getsize(staged_path)
     if size < min_bytes:
         raise RuntimeError(
-            "Staged export for {} is only {} bytes — refusing to overwrite the final file.".format(
+            "Staged export for {} is only {} bytes - refusing to overwrite the final file.".format(
                 label, size))
     if max_bytes is not None and size > max_bytes:
         raise RuntimeError(
-            "Staged export for {} is {:.1f} MB (limit {:.1f} MB) — refusing to overwrite. "
+            "Staged export for {} is {:.1f} MB (limit {:.1f} MB) - refusing to overwrite. "
             "Textures were likely duplicated inside the file; delete leftover .np-export-* "
             "folders and re-export after updating.".format(
                 label, size / (1024.0 * 1024.0), max_bytes / (1024.0 * 1024.0)))
@@ -168,7 +168,7 @@ def clean_definition(idef, cache, temp_indices, include_object, suffix,
 
     rewrite_attributes: optional callable(obj) -> (ObjectAttributes, changed_bool).
     SketchUp passes a normalizer that prefers MaterialFromLayer when the object
-    material is the same packaged wood map as the layer — never bake ByLayer onto
+    material is the same packaged wood map as the layer - never bake ByLayer onto
     MaterialFromObject per face (that ballooned .skp size in 0.1.104). SketchUp
     export also consolidates layer material indices before Export so one wood map
     does not become hundreds of materials/* folders.
@@ -302,7 +302,7 @@ def export_product(inst_id, out_path, include_object, suffix, write_selected,
         if list(rs.SelectedObjects() or []) != [copy_id]:
             raise RuntimeError("Could not select the temporary export copy")
 
-        # System temp only — never beside the user's chosen export folder (iCloud
+        # System temp only - never beside the user's chosen export folder (iCloud
         # / Finder leftover .np-export-* dirs and locked rmtree failures).
         stage_dir = tempfile.mkdtemp(prefix="np-export-")
         staged_path = os.path.join(stage_dir, os.path.basename(out_path))
@@ -314,7 +314,7 @@ def export_product(inst_id, out_path, include_object, suffix, write_selected,
         else:
             validate_staged_file(staged_path, out_path)
         replace_export(staged_path, out_path)
-        # Re-check the final path after replace — catches Drive sync / partial
+        # Re-check the final path after replace - catches Drive sync / partial
         # moves that leave a bad file where the user actually opens it.
         if validate_staged:
             validate_staged(out_path, out_path)

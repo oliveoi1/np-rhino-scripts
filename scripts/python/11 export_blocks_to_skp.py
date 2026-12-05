@@ -1,12 +1,16 @@
+#! python 3
 """
 Export selected block instances to SketchUp (.skp) files.
 
 One file per distinct product block. Nested Rhino blocks stay nested (as
 SketchUp components); geometry is not exploded. Construction / setup content
 (helpers and objects on construction, SKU insertion or setout layers) is left
-out of the file so it does not show in SketchUp. The origin of each file is
-the product's SKU insertion marker when it has one, else the block insertion
-point. Existing output files are replaced only after a new export succeeds.
+out of the file so it does not show in SketchUp. File textures are omitted for
+the write (SketchUp still gets material colours) because Rhino 8 can abort when
+the SketchUp exporter hits a missing or unreadable texture. The origin of each
+file is the product's SKU insertion marker when it has one, else the block
+insertion point. Existing output files are replaced only after a new export
+succeeds.
 """
 
 import os
@@ -48,11 +52,68 @@ def rename_definition(idef, new_name):
         raise RuntimeError("Could not rename block {} to {}".format(idef.Name, new_name))
 
 
+def texture_types():
+    texture_type = Rhino.DocObjects.TextureType
+    names = ("Bitmap", "Bump", "Transparency", "Opacity", "PBR_BaseColor",
+             "PBR_Bump", "PBR_Displacement", "PBR_Metallic", "PBR_Roughness",
+             "PBR_Opacity", "PBR_Emission", "Emap")
+    found = []
+    for name in names:
+        value = getattr(texture_type, name, None)
+        if value is not None and value not in found:
+            found.append(value)
+    return found
+
+
+def with_file_textures_cleared(callback):
+    """Rhino's SketchUp writer can hard-crash on a bad texture file. Export
+    colours only, then put the texture paths back."""
+    backups = []
+    types = texture_types()
+    try:
+        for index in range(sc.doc.Materials.Count):
+            mat = sc.doc.Materials[index]
+            if mat is None:
+                continue
+            cleared = []
+            changed = False
+            for texture_type in types:
+                try:
+                    texture = mat.GetTexture(texture_type)
+                except Exception:
+                    texture = None
+                filename = ""
+                if texture is not None:
+                    filename = (getattr(texture, "FileName", None) or "").strip()
+                if not filename:
+                    continue
+                if mat.SetTexture(Rhino.DocObjects.Texture(), texture_type):
+                    cleared.append((texture_type, filename))
+                    changed = True
+            if changed:
+                sc.doc.Materials.Modify(mat, index, True)
+                backups.append((index, cleared))
+        return callback()
+    finally:
+        for index, cleared in backups:
+            try:
+                mat = sc.doc.Materials[index]
+                if mat is None:
+                    continue
+                for texture_type, filename in cleared:
+                    texture = Rhino.DocObjects.Texture()
+                    texture.FileName = filename
+                    mat.SetTexture(texture, texture_type)
+                sc.doc.Materials.Modify(mat, index, True)
+            except Exception:
+                pass
+
+
 def with_clean_temp_names(callback):
     """Export uses temporary cleaned definitions; give them their real names for
     SketchUp, then put the document names back the way they were."""
-    parked = []   # (definition, name to restore)
-    temps = []    # (definition, temporary name to restore)
+    parked = []
+    temps = []
     try:
         for idef in list(sc.doc.InstanceDefinitions):
             if idef is None or idef.IsDeleted:
@@ -126,7 +187,9 @@ def write_skp(path):
         if not os.path.isfile(path) or os.path.getsize(path) < 64:
             raise RuntimeError("SketchUp export did not produce a usable file")
 
-    with_clean_temp_names(lambda: with_setup_layers_off(do_write))
+    # Clear textures first: a bad texture path aborts Rhino inside ExportSelected.
+    with_file_textures_cleared(
+        lambda: with_clean_temp_names(lambda: with_setup_layers_off(do_write)))
 
 
 def export_instance(inst_id, out_path):

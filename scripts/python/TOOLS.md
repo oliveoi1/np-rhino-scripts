@@ -521,6 +521,8 @@ Run tools from the **NP** launcher (`np_launcher.py`) or the **NPP** tool panel 
 
 **Requires:** SketchUp export available in Rhino 8.
 
+**Materials:** SketchUp gets material colours. File textures are left out of the write on purpose — Rhino 8 can quit hard when the SketchUp exporter hits a missing or unreadable texture.
+
 ---
 
 ### 11a - Export Blocks to Rhino

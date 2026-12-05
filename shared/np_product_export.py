@@ -125,8 +125,55 @@ def temp_definition_name(name, suffix):
     return candidate
 
 
+def layer_material_index(layer_index):
+    """Classic material table index assigned to a layer, or -1."""
+    if layer_index is None or layer_index < 0:
+        return -1
+    layer = sc.doc.Layers.FindIndex(layer_index)
+    if layer is None:
+        return -1
+    for attr in ("RenderMaterialIndex", "MaterialIndex"):
+        try:
+            value = int(getattr(layer, attr))
+        except Exception:
+            continue
+        if value >= 0:
+            return value
+    return -1
+
+
+def bake_export_attributes(obj):
+    """Copy object attrs with MaterialFromObject so SketchUp Export sees bitmaps.
+
+    Most NP maple geometry is MaterialFromLayer. Rhino's SKP writer often emits
+    only the layer colour for ByLayer objects even when the layer material has a
+    localized JPEG — bake the resolved material onto the temporary export copy.
+    Returns (attributes, baked) where baked is True when source/index changed.
+    """
+    attrs = obj.Attributes.Duplicate()
+    from_object = Rhino.DocObjects.ObjectMaterialSource.MaterialFromObject
+    source = attrs.MaterialSource
+    resolved = -1
+    if source == from_object and attrs.MaterialIndex >= 0:
+        resolved = attrs.MaterialIndex
+    else:
+        resolved = layer_material_index(attrs.LayerIndex)
+        if resolved < 0 and attrs.MaterialIndex >= 0:
+            resolved = attrs.MaterialIndex
+    if resolved < 0:
+        return attrs, False
+    baked = (source != from_object) or (attrs.MaterialIndex != resolved)
+    attrs.MaterialSource = from_object
+    attrs.MaterialIndex = resolved
+    return attrs, baked
+
+
 def clean_definition(idef, cache, temp_indices, include_object, suffix):
-    """Reuse an intact definition or build a filtered copy, keeping nested transforms."""
+    """Reuse an intact definition or build a filtered copy, keeping nested transforms.
+
+    Temporary copies also bake ByLayer/ByParent materials onto MaterialFromObject
+    so exporters that only read object materials (SketchUp) get maple bitmaps.
+    """
     if idef.Index in cache:
         return cache[idef.Index]
     cache[idef.Index] = None   # stops a block that contains itself from looping
@@ -137,6 +184,9 @@ def clean_definition(idef, cache, temp_indices, include_object, suffix):
         if not include_object(obj):
             changed = True
             continue
+        attrs, baked = bake_export_attributes(obj)
+        if baked:
+            changed = True
         if isinstance(obj, Rhino.DocObjects.InstanceObject):
             child = obj.InstanceDefinition
             if child is None:
@@ -150,10 +200,10 @@ def clean_definition(idef, cache, temp_indices, include_object, suffix):
                 changed = True
             child_id = sc.doc.InstanceDefinitions[child_index].Id
             geometries.append(Rhino.Geometry.InstanceReferenceGeometry(child_id, obj.InstanceXform))
-            attributes.append(obj.Attributes.Duplicate())
+            attributes.append(attrs)
         else:
             geometries.append(obj.Geometry.Duplicate())
-            attributes.append(obj.Attributes.Duplicate())
+            attributes.append(attrs)
     if not geometries:
         result = None
     elif not changed:
@@ -221,8 +271,9 @@ def export_product(inst_id, out_path, include_object, suffix, write_selected):
         origin_point, origin_kind = export_origin(instance)
         to_origin = Rhino.Geometry.Transform.Translation(
             Rhino.Geometry.Point3d.Origin - origin_point)
+        copy_attrs, _baked = bake_export_attributes(instance)
         copy_id = sc.doc.Objects.AddInstanceObject(
-            clean_index, to_origin * instance.InstanceXform, instance.Attributes.Duplicate())
+            clean_index, to_origin * instance.InstanceXform, copy_attrs)
         if not copy_id or not rs.IsObject(copy_id):
             return False
 

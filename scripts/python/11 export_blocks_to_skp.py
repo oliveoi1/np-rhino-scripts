@@ -8,13 +8,13 @@ insertion markers are left out of the file so they do not show in SketchUp.
 Setup layers are not turned off for the write (that made SketchUp drop most
 nested product geometry).
 
-Materials: Rhino 8's SketchUp Export writes colour-only materials
-(hasTexture="0") even when classic/PBR FileName points at a real local JPEG —
-confirmed on Warehouse NP-Maple. After Export we open the .skp (zip) and inject
-the packaged maple / plywood-edge images into every matching materials/*
-folder, rewriting material.xml to hasTexture="1" the same way SketchUp-authored
-files store grain. That is what actually puts wood in the file; FileName
-prep alone cannot.
+Materials: Most NP maple faces are MaterialFromLayer. Temporary export copies
+bake those to MaterialFromObject (layer material index) so Export sees object
+materials with bitmaps. Maps are also localized to ASCII paths (packaged
+materials/ preferred). Rhino 8's SKP writer still often leaves hasTexture="0";
+after Export we inject packaged maple / plywood-edge images into materials/*
+inside the .skp zip and rewrite material.xml — that is what puts grain in the
+file when Export alone does not.
 
 The origin of each file is the product's SKU insertion marker when it has one,
 else the block insertion point. If a file with that name already exists, it is

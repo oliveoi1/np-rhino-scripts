@@ -523,7 +523,7 @@ Run tools from the **NP** launcher (`np_launcher.py`) or the **NPP** tool panel 
 
 **Overwrite:** An existing `.skp` with the same name is overwritten after the new export succeeds.
 
-**Materials:** SketchUp gets material colours. File textures are left out of the write on purpose — Rhino 8 can quit hard when the SketchUp exporter hits a missing or unreadable texture.
+**Materials:** SketchUp gets the Rhino materials and any texture files that are present and readable. Missing or unreadable texture paths are cleared only for the write — those are what make Rhino 8 quit hard inside the SketchUp exporter.
 
 ---
 

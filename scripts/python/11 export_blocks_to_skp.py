@@ -6,12 +6,12 @@ One file per distinct product block. Nested Rhino blocks stay nested (as
 SketchUp components); geometry is not exploded. Construction helpers and
 insertion markers are left out of the file so they do not show in SketchUp.
 Setup layers are not turned off for the write (that made SketchUp drop most
-nested product geometry). File textures are omitted for the write (SketchUp
-still gets material colours) because Rhino 8 can abort when the SketchUp
-exporter hits a missing or unreadable texture. The origin of each file is the
-product's SKU insertion marker when it has one, else the block insertion
-point. If a file with that name already exists, it is overwritten after the
-new export succeeds.
+nested product geometry). Rhino materials and readable texture files are kept
+so SketchUp gets the same finishes; only missing or unreadable texture paths
+are cleared for the write (Rhino 8 can abort on those). The origin of each
+file is the product's SKU insertion marker when it has one, else the block
+insertion point. If a file with that name already exists, it is overwritten
+after the new export succeeds.
 """
 
 import os
@@ -76,9 +76,30 @@ def texture_types():
     return found
 
 
-def with_file_textures_cleared(callback):
-    """Rhino's SketchUp writer can hard-crash on a bad texture file. Export
-    colours only, then put the texture paths back."""
+def texture_file_usable(path):
+    """True when Rhino's SketchUp writer should be able to open this image."""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        if os.path.getsize(path) < 32:
+            return False
+    except OSError:
+        return False
+    try:
+        from System.Drawing import Bitmap
+        bitmap = Bitmap(path)
+        try:
+            return bitmap.Width > 0 and bitmap.Height > 0
+        finally:
+            bitmap.Dispose()
+    except Exception:
+        return False
+
+
+def with_broken_textures_cleared(callback):
+    """Keep good Rhino materials and textures. Only clear texture paths that are
+    missing or unreadable — those are what make Rhino abort inside the SketchUp
+    writer. Paths are restored after the write."""
     backups = []
     types = texture_types()
     try:
@@ -96,7 +117,7 @@ def with_file_textures_cleared(callback):
                 filename = ""
                 if texture is not None:
                     filename = (getattr(texture, "FileName", None) or "").strip()
-                if not filename:
+                if not filename or texture_file_usable(filename):
                     continue
                 if mat.SetTexture(Rhino.DocObjects.Texture(), texture_type):
                     cleared.append((texture_type, filename))
@@ -178,7 +199,7 @@ def write_skp(path):
         if not os.path.isfile(path) or os.path.getsize(path) < 64:
             raise RuntimeError("SketchUp export did not produce a usable file")
 
-    with_file_textures_cleared(lambda: with_clean_temp_names(do_write))
+    with_broken_textures_cleared(lambda: with_clean_temp_names(do_write))
 
 
 def export_instance(inst_id, out_path):

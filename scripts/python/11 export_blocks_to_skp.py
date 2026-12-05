@@ -6,12 +6,13 @@ One file per distinct product block. Nested Rhino blocks stay nested (as
 SketchUp components); geometry is not exploded. Construction helpers and
 insertion markers are left out of the file so they do not show in SketchUp.
 Setup layers are not turned off for the write (that made SketchUp drop most
-nested product geometry). Rhino materials and readable texture files are kept
-so SketchUp gets the same finishes; only missing or unreadable texture paths
-are cleared for the write (Rhino 8 can abort on those). The origin of each
-file is the product's SKU insertion marker when it has one, else the block
-insertion point. If a file with that name already exists, it is overwritten
-after the new export succeeds.
+nested product geometry). Materials and textures are written the same way as
+the old SketchUp export (Rhino's Export command), with texture paths resolved
+to absolute files first so relative links still come through. Missing texture
+paths are cleared only for the write (Rhino 8 can abort on those). The origin
+of each file is the product's SKU insertion marker when it has one, else the
+block insertion point. If a file with that name already exists, it is
+overwritten after the new export succeeds.
 """
 
 import os
@@ -19,6 +20,7 @@ import re
 import sys
 
 import Rhino
+import rhinoscriptsyntax as rs
 import scriptcontext as sc
 
 SHARED_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "shared"))
@@ -46,8 +48,6 @@ def include_object(obj):
             return False
         layer = sc.doc.Layers[obj.Attributes.LayerIndex]
         layer_path = layer.FullPath if layer else ""
-        # Strict construction folders only — not every setout-related name —
-        # so real nested product parts are kept even if their layer naming is odd.
         parts = layer_path.lower().split("::")
         if any(p.startswith("np-construction") for p in parts):
             return False
@@ -76,30 +76,55 @@ def texture_types():
     return found
 
 
-def texture_file_usable(path):
-    """True when Rhino's SketchUp writer should be able to open this image."""
-    if not path or not os.path.isfile(path):
-        return False
+def document_search_dirs():
+    dirs = []
+    if sc.doc.Path:
+        dirs.append(os.path.dirname(sc.doc.Path))
     try:
-        if os.path.getsize(path) < 32:
-            return False
-    except OSError:
-        return False
-    try:
-        from System.Drawing import Bitmap
-        bitmap = Bitmap(path)
-        try:
-            return bitmap.Width > 0 and bitmap.Height > 0
-        finally:
-            bitmap.Dispose()
+        working = Rhino.ApplicationSettings.FileSettings.WorkingFolder
+        if working:
+            dirs.append(working)
     except Exception:
-        return False
+        pass
+    seen = set()
+    ordered = []
+    for folder in dirs:
+        key = os.path.normcase(os.path.abspath(folder))
+        if key in seen or not os.path.isdir(folder):
+            continue
+        seen.add(key)
+        ordered.append(folder)
+    return ordered
 
 
-def with_broken_textures_cleared(callback):
-    """Keep good Rhino materials and textures. Only clear texture paths that are
-    missing or unreadable — those are what make Rhino abort inside the SketchUp
-    writer. Paths are restored after the write."""
+def resolve_texture_path(filename):
+    """Turn a Rhino texture link into an absolute file path when possible."""
+    filename = (filename or "").strip().strip('"')
+    if not filename:
+        return None
+    candidates = [filename, os.path.expanduser(filename)]
+    for folder in document_search_dirs():
+        candidates.append(os.path.join(folder, filename))
+        candidates.append(os.path.join(folder, os.path.basename(filename)))
+    try:
+        found = sc.doc.FindFile(filename)
+        if found:
+            candidates.append(found)
+    except Exception:
+        pass
+    for candidate in candidates:
+        try:
+            if candidate and os.path.isfile(candidate) and os.path.getsize(candidate) >= 32:
+                return os.path.abspath(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def with_textures_prepared(callback):
+    """Resolve relative texture links to absolute paths for the write. Clear
+    only paths that still cannot be found — those abort Rhino's SketchUp writer.
+    Original paths are restored afterwards."""
     backups = []
     types = texture_types()
     try:
@@ -107,32 +132,41 @@ def with_broken_textures_cleared(callback):
             mat = sc.doc.Materials[index]
             if mat is None:
                 continue
-            cleared = []
+            changes = []
             changed = False
             for texture_type in types:
                 try:
                     texture = mat.GetTexture(texture_type)
                 except Exception:
                     texture = None
-                filename = ""
-                if texture is not None:
-                    filename = (getattr(texture, "FileName", None) or "").strip()
-                if not filename or texture_file_usable(filename):
+                if texture is None:
                     continue
-                if mat.SetTexture(Rhino.DocObjects.Texture(), texture_type):
-                    cleared.append((texture_type, filename))
+                filename = (getattr(texture, "FileName", None) or "").strip()
+                if not filename:
+                    continue
+                resolved = resolve_texture_path(filename)
+                if resolved:
+                    if os.path.normcase(os.path.normpath(resolved)) == os.path.normcase(
+                            os.path.normpath(filename)):
+                        continue
+                    texture.FileName = resolved
+                    if mat.SetTexture(texture, texture_type):
+                        changes.append((texture_type, filename))
+                        changed = True
+                elif mat.SetTexture(Rhino.DocObjects.Texture(), texture_type):
+                    changes.append((texture_type, filename))
                     changed = True
             if changed:
                 sc.doc.Materials.Modify(mat, index, True)
-                backups.append((index, cleared))
+                backups.append((index, changes))
         return callback()
     finally:
-        for index, cleared in backups:
+        for index, changes in backups:
             try:
                 mat = sc.doc.Materials[index]
                 if mat is None:
                     continue
-                for texture_type, filename in cleared:
+                for texture_type, filename in changes:
                     texture = Rhino.DocObjects.Texture()
                     texture.FileName = filename
                     mat.SetTexture(texture, texture_type)
@@ -183,23 +217,33 @@ def with_clean_temp_names(callback):
                 pass
 
 
+def path_for_rhino_command(full_path):
+    return full_path.replace("\\", "/")
+
+
 def write_skp(path):
-    options = Rhino.FileIO.FileSkpWriteOptions()
-    options.ExportPlanarRegionsAsPolygons = True
-    version_enum = getattr(Rhino.FileIO.FileSkpWriteOptions, "SketchUpVersion", None)
-    if version_enum is not None:
-        for name in ("SketchUp2021", "V2021", "Sketchup2021", "SU2021"):
-            if hasattr(version_enum, name):
-                options.Version = getattr(version_enum, name)
-                break
+    """Use Rhino's Export command — same path that used to embed wood textures —
+    after preparing material texture paths."""
 
     def do_write():
-        if not sc.doc.ExportSelected(path, options.ToDictionary()):
-            raise RuntimeError("Rhino could not write the SketchUp file")
-        if not os.path.isfile(path) or os.path.getsize(path) < 64:
-            raise RuntimeError("SketchUp export did not produce a usable file")
+        cmd_path = path_for_rhino_command(os.path.normpath(path))
+        commands = [
+            '_-Export "{}" _Enter'.format(cmd_path),
+            '_-Export "{}" _Enter _Enter'.format(cmd_path),
+        ]
+        for index, command in enumerate(commands):
+            if os.path.isfile(path):
+                os.remove(path)
+            ok = rs.Command(command, echo=False)
+            cancelled = rs.LastCommandResult() == 1
+            if ok and not cancelled and os.path.isfile(path) and os.path.getsize(path) >= 64:
+                return
+            product.check_cancelled()
+            if cancelled and index == len(commands) - 1:
+                raise product.ExportCancelled("Export command cancelled")
+        raise RuntimeError("Rhino could not write the SketchUp file")
 
-    with_broken_textures_cleared(lambda: with_clean_temp_names(do_write))
+    with_textures_prepared(lambda: with_clean_temp_names(do_write))
 
 
 def export_instance(inst_id, out_path):
